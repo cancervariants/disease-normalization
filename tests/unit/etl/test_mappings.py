@@ -26,11 +26,12 @@ def row(
     comment="",
     modifier="",
     version="",
+    author="orcid:test",
 ):
     return (
         f"DOID:6032\tSubject\tdoid\t2025-06-27\t{predicate}\t{modifier}\t{target}\tTarget\t"
         f"{target.partition(':')[0]}\t{version}\t"
-        f"semapv:ManualMappingCuration\torcid:test\t{comment}\n"
+        f"semapv:ManualMappingCuration\t{author}\t{comment}\n"
     )
 
 
@@ -58,6 +59,16 @@ def test_load_and_convert(tmp_path, comment, version):
     assert converted.coding.systemVersion == (version or None)
     assert {e.name: e.value for e in converted.extensions} == {
         "author_id": "orcid:test",
+        "mapping_justification": "semapv:ManualMappingCuration",
+    }
+
+
+def test_load_and_convert_blank_author(tmp_path):
+    path = write_tsv(tmp_path / "mappings.tsv", row(author=""))
+    (loaded,) = mappings.load_mappings(path)["DOID:6032"]
+
+    assert loaded.author_id is None
+    assert {e.name: e.value for e in loaded.to_concept_mapping().extensions} == {
         "mapping_justification": "semapv:ManualMappingCuration",
     }
 

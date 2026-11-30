@@ -56,8 +56,8 @@ class SssomMapping(BaseModel):
 
         Use the predicate as the relation and derive the coding from the object ID.
         Set the coding name from the object label and its system version from the
-        object source version when supplied. The two extensions are mapping
-        justification and author ID, with a null value for a missing author ID.
+        object source version when supplied. Include the mapping justification
+        and the author ID when present.
 
         :param allow_negated: Allow conversion when the caller tracks negation.
         :raises ValueError: If negation is disallowed or the target ID is unsupported.
@@ -74,8 +74,9 @@ class SssomMapping(BaseModel):
             coding.systemVersion = self.object_source_version
         extensions = [
             Extension(name="mapping_justification", value=self.mapping_justification),
-            Extension(name="author_id", value=self.author_id),
         ]
+        if self.author_id:
+            extensions.append(Extension(name="author_id", value=self.author_id))
         return ConceptMapping(
             coding=coding, relation=self.predicate_id, extensions=extensions
         )

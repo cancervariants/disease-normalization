@@ -18,9 +18,11 @@ from disease.database.database import AbstractDatabase
 from disease.database.dynamodb import DynamoDbDatabase
 from disease.schemas import (
     PREFIX_LOOKUP,
+    MappingJustification,
     RecordType,
     RefType,
     SourceName,
+    SssomMapping,
     coding_to_concept_id,
     concept_id_to_coding,
     mapcon_to_disease,
@@ -245,16 +247,18 @@ def test_supplemental_mappings_inclusion(
 ):
     concept_id = "DOID:769"
     curated_target = "ncit:C4207"
+    curated_mapping = SssomMapping(
+        subject_id=concept_id,
+        predicate_id=Relation.EXACT_MATCH,
+        object_id=curated_target,
+        mapping_justification=MappingJustification.MANUAL_MAPPING_CURATION,
+        author_id=None,
+    ).to_concept_mapping()
     db.add_source_metadata(SourceName.DO, sources[SourceName.DO])
     db.add_record(
         diseases[concept_id],
         SourceName.DO,
-        supplemental_mappings=[
-            ConceptMapping(
-                coding=concept_id_to_coding(curated_target),
-                relation=Relation.EXACT_MATCH,
-            )
-        ],
+        supplemental_mappings=[curated_mapping],
     )
     db.complete_write_transaction()
 
@@ -271,6 +275,16 @@ def test_supplemental_mappings_inclusion(
     assert source is not None
     assert curated_target not in source["xrefs"]
     expected_augmented = {**source, "xrefs": [*source["xrefs"], curated_target]}
+    augmented = db.get_record_by_id(
+        concept_id, include_supplemental_mappings=True, as_condition=True
+    )
+    (stored_mapping,) = (
+        mapping for mapping in augmented.mappings if mapping.coding.id == curated_target
+    )
+    assert stored_mapping.relation == Relation.EXACT_MATCH
+    assert {ext.name: ext.value for ext in stored_mapping.extensions} == {
+        "mapping_justification": "semapv:ManualMappingCuration",
+    }
     assert (
         db.get_record_by_id(concept_id, include_supplemental_mappings=True)
         == expected_augmented
