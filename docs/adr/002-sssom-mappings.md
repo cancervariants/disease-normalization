@@ -27,7 +27,7 @@ Additionally, in applications like MetaKB, we are adding computed broadMatches f
 * Store curated and inferred mappings separately from the source-derived `Condition` JSONB, preserving the provenance of each mapping. Retrieval supports two views:
   * The **source view** contains the source record and its source-provided mappings.
   * The **augmented view** applies curated corrections to the targeted source assertions and includes applicable positive curated and inferred mappings.
-* Retrieval by mapping should use the source view for `GET /search` and the augmented view for `GET /normalize`.
+* Retrieval by exact match mapping should use the source view for `GET /search` and the augmented view for `GET /normalize`.
 
 ## Consequences
 
@@ -38,6 +38,6 @@ Additionally, in applications like MetaKB, we are adding computed broadMatches f
   * Extend the database API to accept supplemental mappings separately: `add_record(self, disease: Condition, src_name: SourceName, *, supplemental_mappings: list[ConceptMapping] | None = None) -> None`. The `disease` argument must contain only source-derived data, including source-provided mappings. Treat an omitted value or `None` as no supplemental mappings for that record. Similarly, add a param to record retrieval methods on the DB for whether supplemental mappings should be included using `include_supplemental_mappings` in the result (this is temporary -- we'll figure out how to move this functioning out of the DB classes in a future ADR).
   * Persist positive supplemental mappings and curated negations separately from the source record. ETL routes SSSOM rows by `predicate_modifier` before converting both sets to `ConceptMapping`. Membership in `mapping_negations` identifies a rejection. The bundled TSV is the audit record for both sets.
   * The retrieval flags are temporary. The GKM-only retrieval follow-up will expose source records and stored curation to a shared resolver for query and merge, preserving both reference lookup views.
-  * Make retrieval explicitly select the source or augmented view, independently of whether it retrieves an individual or merged record. Build the augmented view without mutating the source record, and deduplicate mappings while preserving curation provenance.
+  * Make non-aggregate record retrieval (ie `GET /search`) explicitly select the source or augmented view, independently of whether it retrieves an individual or merged record. Build the augmented view without mutating the source record, and deduplicate mappings while preserving curation provenance. (Aggregated retrieval, because it represents our 'opinionated' version, will use the augmented material.)
   * Apply corrections to augmented reference lookups and merge edges. A rejected exact match must be excluded from both exact-match lookup and merging for the targeted source assertion. The source view retains the original assertion and its lookup reference.
 * Use a separate mechanism for augmenting aliases and other metadata; this decision covers mappings only -- but the manner in which we handle mappings should inform our eventual workflow for handling aliases.
