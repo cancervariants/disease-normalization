@@ -201,18 +201,6 @@ class PostgresDatabase(AbstractDatabase):
             self.drop_db()
             self._create_tables()
             self._add_indexes()
-        else:
-            self._migrate_reference_provenance()
-
-    def _migrate_reference_provenance(self) -> None:
-        with self.conn.transaction(), self.conn.cursor() as cur:
-            cur.execute(
-                """SELECT EXISTS (
-                    SELECT 1 FROM pg_attribute
-                    WHERE attrelid = 'disease_xrefs'::regclass
-                      AND attname = 'is_supplemental' AND NOT attisdropped
-                );"""
-            )
 
     def _add_fkeys(self) -> None:
         """Add fkey relationships."""
@@ -842,7 +830,6 @@ class PostgresDatabase(AbstractDatabase):
         if result != 0:
             msg = f"System call '{result}' returned failing exit code."
             raise DatabaseException(msg)
-        self._migrate_reference_provenance()
 
     def export_db(self, output_directory: Path) -> None:
         """Dump DB to specified location.
