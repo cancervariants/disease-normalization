@@ -7,10 +7,10 @@ database connection.
 
 import abc
 import sys
-from collections.abc import Generator
+from collections.abc import Collection, Generator
+from contextlib import AbstractContextManager, nullcontext
 from enum import StrEnum
 from os import environ
-from pathlib import Path
 
 import click
 from ga4gh.core.models import ConceptMapping
@@ -117,11 +117,39 @@ class AbstractDatabase(abc.ABC):
         """
 
     @abc.abstractmethod
+    def add_source_metadata(self, source_name: SourceName, source: DataSet) -> None:
+        """Add new source metadata entry.
+
+        :param source_name: name of source
+        :param source: source dataset description
+        :raise DatabaseWriteException: if write fails
+        """
+
+    @abc.abstractmethod
     def get_source_metadata(self, src_name: str | SourceName) -> SourceMeta | None:
         """Get license, versioning, data lookup, etc information for a source.
 
         :param src_name: name of the source to get data for
         :return: source metadata, if lookup is successful
+        """
+
+    @abc.abstractmethod
+    def add_record(
+        self,
+        disease: Condition,
+        src_name: SourceName,
+        *,
+        supplemental_mappings: list[ConceptMapping] | None = None,
+        mapping_negations: list[ConceptMapping] | None = None,
+    ) -> None:
+        """Add a source-derived record with separately stored supplemental mappings.
+
+        :param disease: source-derived disease record, including source-provided
+            mappings only
+        :param src_name: name of source for record
+        :param supplemental_mappings: supplemental mappings to store separately from the
+            source record. Omitted, None, and empty lists mean no curated mappings.
+        :param mapping_negations: curated rejections of source assertions.
         """
 
     @staticmethod
@@ -155,6 +183,14 @@ class AbstractDatabase(abc.ABC):
             not in rejected
         ]
         return concept.model_copy(update={"mappings": mappings or None})
+
+    def read_snapshot(self) -> AbstractContextManager:
+        """Keep related reads consistent for one service request."""
+        return nullcontext()
+
+    def source_update(self, sources: Collection[SourceName]) -> AbstractContextManager:
+        """Replace the selected releases atomically on successful context exit."""
+        raise NotImplementedError
 
     def get_source_records(
         self,
@@ -230,34 +266,6 @@ class AbstractDatabase(abc.ABC):
         """
 
     @abc.abstractmethod
-    def add_source_metadata(self, source_name: SourceName, source: DataSet) -> None:
-        """Add new source metadata entry.
-
-        :param source_name: name of source
-        :param source: source dataset description
-        :raise DatabaseWriteException: if write fails
-        """
-
-    @abc.abstractmethod
-    def add_record(
-        self,
-        disease: Condition,
-        src_name: SourceName,
-        *,
-        supplemental_mappings: list[ConceptMapping] | None = None,
-        mapping_negations: list[ConceptMapping] | None = None,
-    ) -> None:
-        """Add a source-derived record with separately stored supplemental mappings.
-
-        :param disease: source-derived disease record, including source-provided
-            mappings only
-        :param src_name: name of source for record
-        :param supplemental_mappings: supplemental mappings to store separately from the
-            source record. Omitted, None, and empty lists mean no curated mappings.
-        :param mapping_negations: curated rejections of source assertions.
-        """
-
-    @abc.abstractmethod
     def delete_source(self, src_name: SourceName) -> None:
         """Delete all data for a source. Use when updating source data.
 
@@ -274,22 +282,6 @@ class AbstractDatabase(abc.ABC):
     @abc.abstractmethod
     def close_connection(self) -> None:
         """Perform any manual connection closure procedures if necessary."""
-
-    @abc.abstractmethod
-    def load_from_remote(self, url: str | None = None) -> None:
-        """Load DB from remote dump. Warning: Deletes all existing data.
-
-        :param url: remote location to retrieve gzipped dump file from
-        :raise: NotImplementedError if not supported by DB
-        """
-
-    @abc.abstractmethod
-    def export_db(self, output_directory: Path) -> None:
-        """Dump DB to specified location.
-
-        :param output_directory: path to directory to save DB dump in
-        :raise: NotImplementedError if not supported by DB
-        """
 
 
 # can be set to either `Dev`, `Staging`, or `Prod`

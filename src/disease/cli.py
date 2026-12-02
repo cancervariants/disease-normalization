@@ -11,6 +11,7 @@ import click
 from disease import __version__
 from disease.config import get_config
 from disease.database.database import DatabaseException, create_db
+from disease.database.dynamodb import DynamoDbDatabase
 from disease.schemas import RecordType, SourceName
 from disease.utils import get_source_meta, get_term_mappings, initialize_logs
 
@@ -95,6 +96,9 @@ def update_from_remote(data_url: str | None, db_url: str, silent: bool) -> None:
     if not data_url:
         data_url = os.environ.get("DISEASE_NORM_REMOTE_DB_URL")
     db = create_db(db_url, False)
+    if isinstance(db, DynamoDbDatabase):
+        msg = "Remote dump loading is unavailable for DynamoDB."
+        raise click.ClickException(msg)
     try:
         db.load_from_remote(data_url)
     except NotImplementedError:
@@ -162,7 +166,11 @@ def dump_database(output_directory: Path, db_url: str, silent: bool) -> None:
 @cli.command()
 @click.argument("sources", nargs=-1)
 @click.option("--all", "all_", is_flag=True, help="Update records for all sources.")
-@click.option("--normalize", is_flag=True, help="Create normalized records.")
+@click.option(
+    "--normalize",
+    is_flag=True,
+    help="Accepted for compatibility. Source updates include normalization.",
+)
 @click.option("--db_url", help=URL_DESCRIPTION)
 @click.option("--aws_instance", is_flag=True, help="Use cloud DynamodDB instance.")
 @click.option(
@@ -222,12 +230,10 @@ def update(
 
     db = create_db(db_url, aws_instance)
 
-    processed_ids = None
     try:
         from disease.etl.update import (  # noqa: PLC0415
             update_all_sources,
-            update_normalized,
-            update_source,
+            update_sources,
         )
     except ImportError as e:
         click.echo(
@@ -235,7 +241,7 @@ def update(
         )
         click.get_current_context().exit(1)
     if all_:
-        processed_ids = update_all_sources(db, use_existing, silent=silent)
+        update_all_sources(db, use_existing, silent=silent)
     elif sources:
         parsed_sources = set()
         failed_source_names = []
@@ -249,16 +255,9 @@ def update(
             click.echo(f"Valid source options are {list(SourceName)}")
             click.get_current_context().exit(1)
 
-        working_processed_ids = set()
-        for source_name in parsed_sources:
-            working_processed_ids |= update_source(
-                source_name, db, use_existing=use_existing, silent=silent
-            )
-        if len(sources) == len(SourceName):
-            processed_ids = working_processed_ids
-
-    if normalize:
-        update_normalized(db, processed_ids, silent=silent)
+        update_sources(db, parsed_sources, use_existing, silent)
+    elif normalize and not silent:
+        click.echo("Normalization is available after every source update.")
 
 
 @cli.command()

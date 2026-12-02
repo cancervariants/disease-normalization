@@ -4,18 +4,15 @@ import logging
 from collections.abc import Collection
 from timeit import default_timer as timer
 
-from ga4gh.core.models import ConceptMapping, Relation
+from ga4gh.core.models import Relation
 from ga4gh.va_spec.base import Condition
 from tqdm import tqdm
 
+from disease.aggregation import aggregate_conditions
 from disease.database.database import AbstractDatabase
 from disease.schemas import (
-    DISEASE_CONCEPT_TYPE,
-    PREFIX_LOOKUP,
     NamespacePrefix,
-    SourcePriority,
     coding_to_concept_id,
-    concept_id_to_coding,
 )
 
 _logger = logging.getLogger(__name__)
@@ -157,57 +154,4 @@ class Merge:
                     record_id_set,
                 )
 
-        def record_order(disease: Condition) -> tuple:
-            """Provide priority values of concepts for sort function."""
-            prefix = disease.id.split(":", 1)[0]
-            src_name = PREFIX_LOOKUP[prefix.lower()]
-            source_rank = SourcePriority[src_name.upper()].value
-            return source_rank, disease.id
-
-        records.sort(key=record_order)
-
-        concept_id = records[0].id
-        name = records[0].name
-        aliases = records[0].aliases or []
-        mappings = list(records[0].mappings or [])
-        extensions = records[0].extensions or []
-
-        for record in records[1:]:
-            if record.aliases:
-                aliases.extend(record.aliases)
-            if record.mappings:
-                mappings.extend(
-                    [
-                        *record.mappings,
-                        ConceptMapping(
-                            coding=record.primaryCoding, relation=Relation.EXACT_MATCH
-                        ),
-                    ]
-                )
-            if record.extensions:
-                extensions.extend(record.extensions)
-
-        primary_coding = concept_id_to_coding(concept_id)
-
-        aliases = list(set(aliases)) if aliases else None
-        unique_mappings = []
-        for mapping in mappings:
-            if (
-                mapping.coding.id != primary_coding.id
-                and mapping not in unique_mappings
-            ):
-                unique_mappings.append(mapping)
-        extensions = (
-            list({e.name: e for e in extensions}.values()) if extensions else None
-        )
-
-        merged_disease = Condition(
-            id=f"normalize.disease.{concept_id}",
-            conceptType=DISEASE_CONCEPT_TYPE,
-            primaryCoding=primary_coding,
-            name=name,
-            aliases=aliases,
-            mappings=unique_mappings if mappings else None,
-            extensions=extensions,
-        )
-        return merged_disease, final_ids
+        return aggregate_conditions(records), final_ids

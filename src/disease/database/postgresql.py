@@ -6,26 +6,33 @@ import logging
 import os
 import tarfile
 import tempfile
-from collections.abc import Generator
+from collections.abc import Collection, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from itertools import groupby
 from pathlib import Path
-from typing import Any, ClassVar
+from threading import RLock
 
 import psycopg
 import requests
 from ga4gh.core.models import ConceptMapping, Relation
 from ga4gh.va_spec.base import Condition, DataSet
-from psycopg.errors import DuplicateObject, DuplicateTable, UniqueViolation
 from psycopg.types.json import Jsonb
 
+from disease.aggregation import aggregate_conditions
 from disease.config import get_config
 from disease.database import AbstractDatabase, DatabaseException, DatabaseWriteException
 from disease.schemas import (
+    NAMESPACE_LOOKUP,
+    PREFIX_LOOKUP,
     DataLicenseAttributes,
+    MatchType,
     RecordType,
     RefType,
     SourceDataSet,
     SourceMeta,
     SourceName,
+    SourcePriority,
     coding_to_concept_id,
     mapcon_to_disease,
 )
@@ -72,9 +79,11 @@ class PostgresDatabase(AbstractDatabase):
             else:
                 conninfo = f"dbname={db_name} user={user}"
 
-        self.conn = psycopg.connect(conninfo)
+        self._conninfo = conninfo
+        self.conn = psycopg.connect(conninfo, autocommit=True)
+        self._writer = ContextVar("source_update", default=None)
+        self._read_lock = RLock()
         self.initialize_db()
-        self._cached_sources: dict[str, SourceMeta] = {}
 
         atexit.register(self.close_connection)
 
@@ -95,6 +104,7 @@ class PostgresDatabase(AbstractDatabase):
         return [t[0] for t in tables]
 
     _drop_db_query = b"""
+    DROP VIEW IF EXISTS disease_references, disease_neighbors;
     DROP TABLE IF EXISTS
         disease_aliases,
         disease_associations,
@@ -122,7 +132,6 @@ class PostgresDatabase(AbstractDatabase):
 
         with self.conn.cursor() as cur:
             cur.execute(self._drop_db_query)
-            self.conn.commit()
         _logger.info("Dropped all existing disease normalizer tables.")
 
     def check_schema_initialized(self) -> bool:
@@ -130,114 +139,84 @@ class PostgresDatabase(AbstractDatabase):
 
         :return: True if DB appears to be fully initialized, False otherwise
         """
-        try:
-            with self.conn.cursor() as cur:
-                cur.execute((SCRIPTS_DIR / "create_tables.sql").read_bytes())
-        except DuplicateTable:
-            self.conn.rollback()
-        else:
-            _logger.info("Disease table existence check failed.")
-            self.conn.rollback()
-            return False
-        try:
-            with self.conn.cursor() as cur:
-                cur.execute((SCRIPTS_DIR / "add_fkeys.sql").read_bytes())
-        except DuplicateObject:
-            self.conn.rollback()
-        else:
-            _logger.info("Disease foreign key existence check failed.")
-            self.conn.rollback()
-            return False
-        try:
-            with self.conn.cursor() as cur:
-                cur.execute((SCRIPTS_DIR / "add_indexes.sql").read_bytes())
-        except DuplicateTable:
-            self.conn.rollback()
-        else:
-            _logger.info("Disease indexes check failed.")
-            self.conn.rollback()
-            return False
-
-        return True
-
-    _check_sources_query = b"SELECT name FROM disease_sources;"
-    _check_concepts_query = b"SELECT COUNT(1) FROM disease_concepts LIMIT 1;"
-    _check_merged_query = b"SELECT COUNT(1) FROM disease_merged LIMIT 1;"
+        row = self.conn.execute(
+            "SELECT to_regclass('disease_references'), to_regclass('disease_neighbors'), "
+            "to_regclass('idx_dx_owner')"
+        ).fetchone()
+        return all(row)
 
     def check_tables_populated(self) -> bool:
-        """Perform rudimentary checks to see if tables are populated.
-        Emphasis is on rudimentary -- if some fiendish element has deleted half of the
-        disease aliases, this method won't pick it up. It just wants to see if a few
-        critical tables have at least a small number of records.
-
-        :return: True if queries successful, false if DB appears empty
-        """
-        with self.conn.cursor() as cur:
-            cur.execute(self._check_sources_query)
-            results = cur.fetchall()
-        if len(results) < len(SourceName):
-            _logger.info("Disease sources table is missing expected sources.")
-            return False
-
-        with self.conn.cursor() as cur:
-            cur.execute(self._check_concepts_query)
-            result = cur.fetchone()
-        if not result or result[0] < 1:
-            _logger.info("Disease records table is empty.")
-            return False
-
-        with self.conn.cursor() as cur:
-            cur.execute(self._check_merged_query)
-            result = cur.fetchone()
-        if not result or result[0] < 1:
-            _logger.info("Normalized disease records table is empty.")
-            return False
-
-        return True
+        """Check source metadata and source concepts in the published dataset."""
+        return self.conn.execute(
+            "SELECT (SELECT count(*) FROM disease_sources) >= %s "
+            "AND EXISTS (SELECT 1 FROM disease_concepts)",
+            (len(SourceName),),
+        ).fetchone()[0]
 
     def initialize_db(self) -> None:
-        """Check if DB is set up. If not, create tables/indexes/views."""
-        if not self.check_schema_initialized():
-            self.drop_db()
-            self._create_tables()
-            self._add_indexes()
+        """Create the schema or migrate an existing source dataset in one transaction."""
+        if self.check_schema_initialized():
+            return
+        with self.conn.transaction():
+            self.conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('disease_normalizer_schema'))"
+            )
+            if self.check_schema_initialized():
+                return
+            tables = self.list_tables()
+            if "disease_concepts" in tables:
+                # Earlier releases indexed only supplemental exact matches.
+                with self.conn.cursor(name="curated_associations") as rows:
+                    rows.execute(
+                        "SELECT concept_id, curated_mappings FROM disease_concepts WHERE curated_mappings <> '[]'::jsonb"
+                    )
+                    for concept_id, mappings in rows:
+                        for raw in mappings:
+                            mapping = ConceptMapping.model_validate(raw)
+                            if mapping.relation != Relation.EXACT_MATCH:
+                                self.conn.execute(
+                                    self._insert_assoc_query,
+                                    (
+                                        coding_to_concept_id(mapping.coding),
+                                        concept_id,
+                                        True,
+                                        False,
+                                    ),
+                                )
+                self.conn.execute(
+                    "ALTER TABLE disease_concepts DROP COLUMN IF EXISTS merge_ref"
+                )
+                self.conn.execute("DROP TABLE IF EXISTS disease_merged")
+                self.conn.execute(
+                    "ALTER TABLE disease_labels ALTER COLUMN concept_id SET NOT NULL"
+                )
+            else:
+                self.conn.execute((SCRIPTS_DIR / "create_tables.sql").read_bytes())
+            self.conn.execute((SCRIPTS_DIR / "add_indexes.sql").read_bytes())
+            self.conn.execute((SCRIPTS_DIR / "create_views.sql").read_bytes())
 
-    def _add_fkeys(self) -> None:
-        """Add fkey relationships."""
-        add_fkey_query = (SCRIPTS_DIR / "add_fkeys.sql").read_bytes()
-        with self.conn.cursor() as cur:
-            cur.execute(add_fkey_query)
-            self.conn.commit()
+    @contextmanager
+    def read_snapshot(self) -> Generator[None, None, None]:
+        """Read the response and its metadata from the same committed snapshot."""
+        with self._read_lock, self.conn.transaction():
+            self.conn.execute(
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+            )
+            yield
 
-    def _drop_fkeys(self) -> None:
-        """Drop fkey relationships."""
-        drop_fkey_query = (SCRIPTS_DIR / "drop_fkeys.sql").read_bytes()
-        with self.conn.cursor() as cur:
-            cur.execute(drop_fkey_query)
-            self.conn.commit()
-
-    def _add_indexes(self) -> None:
-        """Create core search indexes."""
-        add_indexes_query = (SCRIPTS_DIR / "add_indexes.sql").read_bytes()
-        with self.conn.cursor() as cur:
-            cur.execute(add_indexes_query)
-            self.conn.commit()
-
-    def _drop_indexes(self) -> None:
-        """Drop all custom indexes."""
-        drop_indexes_query = (SCRIPTS_DIR / "drop_indexes.sql").read_bytes()
-        with self.conn.cursor() as cur:
-            cur.execute(drop_indexes_query)
-            self.conn.commit()
-
-    def _create_tables(self) -> None:
-        """Create all tables, indexes, and views."""
-        _logger.debug("Creating new disease normalizer tables.")
-        tables_query = (SCRIPTS_DIR / "create_tables.sql").read_bytes()
-
-        with self.conn.cursor() as cur:
-            cur.execute(tables_query)
-            self.conn.commit()
+    @contextmanager
+    def source_update(
+        self, sources: Collection[SourceName]
+    ) -> Generator[None, None, None]:
+        """Publish selected source releases together, rolling back failed imports."""
+        with psycopg.connect(self._conninfo) as writer:
+            writer.execute("LOCK TABLE disease_sources IN SHARE ROW EXCLUSIVE MODE")
+            token = self._writer.set(writer)
+            try:
+                self._delete_sources(writer, sources)
+                yield
+            finally:
+                self._writer.reset(token)
 
     _source_metadata_query = b"SELECT * FROM disease_sources WHERE name = %s;"
 
@@ -250,9 +229,6 @@ class PostgresDatabase(AbstractDatabase):
         if isinstance(src_name, SourceName):
             src_name = src_name.value
 
-        if src_name in self._cached_sources:
-            return self._cached_sources[src_name]
-
         with self.conn.cursor() as cur:
             cur.execute(self._source_metadata_query, (src_name,))
             metadata_result = cur.fetchone()
@@ -261,7 +237,7 @@ class PostgresDatabase(AbstractDatabase):
             dataset = SourceDataSet(**metadata_result[1])
 
             # transform into old data structure for now
-            metadata = SourceMeta(
+            return SourceMeta(
                 data_license=dataset.license.name,
                 data_license_url=dataset.get_data_license_url(),
                 version=dataset.version,
@@ -271,308 +247,198 @@ class PostgresDatabase(AbstractDatabase):
                     **dataset.get_license_attributes()
                 ),
             )
-            self._cached_sources[src_name] = metadata
-            return metadata
 
-    _record_query = b"SELECT * FROM disease_concepts WHERE lower(concept_id) = %s;"
-
-    def _format_source_record(
+    def _condition(
         self,
-        source_row: tuple,
-        *,
-        include_supplemental_mappings: bool = False,
-        apply_mapping_negations: bool = False,
-        as_condition: bool = False,
-    ) -> dict | Condition:
-        """Restructure row from disease_concepts table as source record result object.
-
-        [Temporary, eventually remove once API is fully converted to GKM models]
-
-        :param source_row: result tuple from psycopg
-        :return: reformatted dictionary keying disease properties to row values
-        """
-        mc = Condition(**source_row[3])
-        if apply_mapping_negations:
-            mc = self._without_negated_mappings(
-                mc,
-                [ConceptMapping.model_validate(mapping) for mapping in source_row[5]],
+        data: dict,
+        curated: list,
+        negated: list,
+        supplemental: bool,
+        negations: bool,
+    ) -> Condition:
+        condition = Condition.model_validate(data)
+        if negations:
+            condition = self._without_negated_mappings(
+                condition, [ConceptMapping.model_validate(m) for m in negated]
             )
-        if include_supplemental_mappings:
-            mc = self._with_supplemental_mappings(
-                mc, [ConceptMapping.model_validate(m) for m in (source_row[4] or [])]
+        if supplemental and curated:
+            condition = self._with_supplemental_mappings(
+                condition, [ConceptMapping.model_validate(m) for m in curated]
             )
-        if as_condition:
-            return mc
-        record = mapcon_to_disease(mc).model_dump()
-        record["src_name"] = source_row[1]
-        record["merge_ref"] = source_row[2]
-        record["item_type"] = RecordType.IDENTITY.value
+        return condition
 
-        return record
-
-    def _get_record(
-        self,
-        concept_id: str,
-        *,
-        include_supplemental_mappings: bool = False,
-        apply_mapping_negations: bool = False,
-        as_condition: bool = False,
-    ) -> dict | Condition | None:
-        """Retrieve non-merged record. The query is pretty different, so this method
-        is broken out for PostgreSQL.
-
-        :param concept_id: ID of concept to get
-        :return: complete record object if successful
-        """
-        concept_id_param = concept_id.lower()
-
-        with self.conn.cursor() as cur:
-            cur.execute(self._record_query, [concept_id_param])
-            result = cur.fetchone()
-        if not result:
-            return None
-
-        return self._format_source_record(
-            result,
-            include_supplemental_mappings=include_supplemental_mappings,
-            apply_mapping_negations=apply_mapping_negations,
-            as_condition=as_condition,
-        )
-
-    _merged_record_query = b"SELECT * FROM disease_merged WHERE lower(concept_id) = %s;"
-
-    def _format_merged_record(self, merged_row: tuple) -> dict:
-        """Restructure row from disease_merged table as normalized result object.
-
-        :param merged_row: result tuple from psycopg
-        :return: reformatted dictionary keying normalized disease properties to row values
-        """
-        disease_mc = Condition(**merged_row[1])
-        record = mapcon_to_disease(disease_mc).model_dump(exclude_none=True)
-        record["item_type"] = RecordType.MERGER.value
-        return record
-
-    def _get_merged_record(
-        self, concept_id: str, *, as_condition: bool = False
-    ) -> dict | Condition | None:
-        """Retrieve normalized record from DB.
-
-        :param concept_id: normalized ID for the merged record
-        :return: normalized record if successful
-        """
-        concept_id = concept_id.lower()
-        with self.conn.cursor() as cur:
-            cur.execute(self._merged_record_query, [concept_id])
-            result = cur.fetchone()
-        if not result:
-            return None
-
-        return (
-            Condition(**result[1])
-            if as_condition
-            else self._format_merged_record(result)
-        )
-
-    def get_record_by_id(
-        self,
-        concept_id: str,
-        case_sensitive: bool = True,  # noqa: ARG002
-        merge: bool = False,
-        *,
-        include_supplemental_mappings: bool = False,
-        apply_mapping_negations: bool = False,
-        as_condition: bool = False,
-    ) -> dict | Condition | None:
-        """Fetch record corresponding to provided concept ID
-
-        :param str concept_id: concept ID for disease record
-        :param bool case_sensitive: not used by this implementation -- lookups use
-           case-insensitive index
-        :param bool merge: if true, look for merged record; look for identity record
-           otherwise.
-        :param include_supplemental_mappings: include separately stored supplemental mappings
-            for source records only. Stored merged records remain unchanged.
-            The legacy dict conversion does not preserve mapping provenance or
-            relation detail. Defaults to False.
-        :param apply_mapping_negations: filter rejected source assertions.
-        :param as_condition: return the native model with mapping predicates preserved.
-        :return: complete disease record, if match is found; None otherwise
-        """
-        if merge:
-            return self._get_merged_record(concept_id, as_condition=as_condition)
-        return self._get_record(
-            concept_id,
-            include_supplemental_mappings=include_supplemental_mappings,
-            apply_mapping_negations=apply_mapping_negations,
-            as_condition=as_condition,
-        )
-
-    _ref_types_query: ClassVar[dict] = {
-        RefType.LABEL: "SELECT DISTINCT concept_id FROM disease_labels WHERE lower(label) = %s AND (%s OR NOT is_supplemental);",
-        RefType.ALIASES: "SELECT DISTINCT concept_id FROM disease_aliases WHERE lower(alias) = %s AND (%s OR NOT is_supplemental);",
-        RefType.XREFS: "SELECT DISTINCT concept_id FROM disease_xrefs WHERE lower(xref) = %s AND (%s OR NOT is_supplemental) AND (NOT %s OR NOT is_negated);",
-        RefType.ASSOCIATED_WITH: "SELECT DISTINCT concept_id FROM disease_associations WHERE lower(associated_with) = %s AND (%s OR NOT is_supplemental) AND (NOT %s OR NOT is_negated);",
-    }
-
-    def get_refs_by_type(
-        self,
-        search_term: str,
-        ref_type: RefType,
-        *,
-        include_supplemental: bool = True,
-    ) -> list[str]:
-        """Retrieve concept IDs for records matching the user's query. Other methods
-        are responsible for actually retrieving full records.
-
-        :param search_term: string to match against
-        :param ref_type: type of match to look for.
-        :param include_supplemental: use curated additions and negations.
-            False selects original source references.
-        :return: list of associated concept IDs. Empty if lookup fails.
-        """
-        query = self._ref_types_query.get(ref_type)
-        if not query:
-            msg = "invalid reference type"
-            raise ValueError(msg)
-
-        with self.conn.cursor() as cur:
-            params = (search_term.lower(), include_supplemental)
-            if ref_type in (RefType.XREFS, RefType.ASSOCIATED_WITH):
-                params = (*params, include_supplemental)
-            cur.execute(query, params)
-            concept_ids = cur.fetchall()
-        if concept_ids:
-            return [i[0] for i in concept_ids]
-        return []
-
-    _source_ids_query = b"""
-    SELECT concept_id FROM disease_concepts dc
-    LEFT JOIN disease_sources ds ON ds.name = dc.source
-    WHERE ds.name = %s;
+    _candidates = b"""
+        SELECT concept_id, 'concept_id' AS kind FROM disease_concepts
+        WHERE lower(concept_id) = ANY(%(ids)s::text[])
+        UNION ALL
+        SELECT concept_id, kind FROM disease_references
+        WHERE lower(term) = %(term)s
+          AND (%(supplemental)s OR NOT is_supplemental)
+          AND (NOT %(negations)s OR NOT is_negated)
     """
-    _all_ids_query = b"SELECT concept_id FROM disease_concepts;"
+
+    @staticmethod
+    def _lookup_params(term: str, supplemental: bool, negations: bool) -> dict:
+        term = term.strip().lower()
+        ids = [
+            term,
+            *(
+                f"{ns}:{term}"
+                for prefix, ns in NAMESPACE_LOOKUP.items()
+                if term.startswith(prefix)
+            ),
+        ]
+        return {
+            "term": term,
+            "ids": ids,
+            "supplemental": supplemental,
+            "negations": negations,
+        }
+
+    def get_source_records(
+        self,
+        term: str,
+        *,
+        ref_type: RefType | None = None,
+        include_supplemental_mappings: bool = True,
+        apply_mapping_negations: bool = True,
+        sources: list[SourceName] | None = None,
+    ) -> dict[SourceName, dict[MatchType, list[Condition]]]:
+        """Return matching conditions grouped by source and match strength."""
+        params = self._lookup_params(
+            term, include_supplemental_mappings, apply_mapping_negations
+        )
+        params.update(
+            kind=ref_type, sources=list(SourceName) if sources is None else sources
+        )
+        query = (
+            b"WITH matches AS ("
+            + self._candidates
+            + b""")
+            SELECT c.source, c.data, c.curated_mappings, c.mapping_negations, array_agg(DISTINCT m.kind)
+            FROM (SELECT concept_id, kind FROM matches
+                  WHERE %(kind)s::text IS NULL OR kind = %(kind)s) m
+            JOIN disease_concepts c USING (concept_id)
+            WHERE c.source = ANY(%(sources)s::text[])
+            GROUP BY c.concept_id ORDER BY c.concept_id
+        """
+        )
+        result = {}
+        for source, data, curated, rejected, kinds in self.conn.execute(query, params):
+            condition = self._condition(
+                data,
+                curated,
+                rejected,
+                include_supplemental_mappings,
+                apply_mapping_negations,
+            )
+            groups = result.setdefault(SourceName(source), {})
+            for strength in {MatchType[kind.upper()] for kind in kinds}:
+                groups.setdefault(strength, []).append(condition)
+        return result
+
+    def get_normalization_members(self, term: str) -> tuple[MatchType, list[Condition]]:
+        """Rank augmented matches and traverse the winning component in one statement."""
+        params = self._lookup_params(
+            term.strip().lower().removeprefix("normalize.disease."), True, True
+        )
+        params.update(
+            kinds=["concept_id", *(r.value for r in RefType)],
+            priorities=[SourceName[p.name].value for p in SourcePriority],
+        )
+        query = (
+            b"WITH RECURSIVE candidates AS ("
+            + self._candidates
+            + b"""), winner AS (
+            SELECT c.concept_id, m.kind FROM candidates m JOIN disease_concepts c USING (concept_id)
+            ORDER BY EXISTS (SELECT 1 FROM disease_neighbors e WHERE e.concept_id = c.concept_id) DESC,
+                     array_position(%(kinds)s::text[], m.kind),
+                     array_position(%(priorities)s::text[], c.source::text), lower(c.concept_id)
+            LIMIT 1
+        ), members(concept_id) AS (
+            SELECT concept_id FROM winner
+            UNION
+            SELECT e.peer_id FROM members m JOIN disease_neighbors e USING (concept_id)
+        )
+        SELECT winner.kind, c.data, c.curated_mappings, c.mapping_negations
+        FROM members JOIN disease_concepts c USING (concept_id) CROSS JOIN winner
+        ORDER BY lower(c.concept_id)
+        """
+        )
+        rows = self.conn.execute(query, params).fetchall()
+        if not rows:
+            return MatchType.NO_MATCH, []
+        return MatchType[rows[0][0].upper()], [
+            self._condition(data, curated, negated, True, True)
+            for _, data, curated, negated in rows
+        ]
 
     def get_all_concept_ids(self, source: SourceName | None = None) -> set[str]:
-        """Retrieve concept IDs for use in generating normalized records.
-
-        :param source: optionally, just get all IDs for a specific source
-        :return: Set of concept IDs as strings.
-        """
-        if source is not None:
-            ids_query = self._source_ids_query
-        else:
-            ids_query = self._all_ids_query
-        with self.conn.cursor() as cur:
-            if source is None:
-                cur.execute(ids_query)
-            else:
-                cur.execute(ids_query, (source,))
-            ids_tuple = cur.fetchall()
-        return {i[0] for i in ids_tuple}
-
-    _get_all_normalized_records_query = b"SELECT * FROM disease_merged;"
-    _get_all_unmerged_source_records_query = (
-        b"SELECT * FROM disease_concepts WHERE merge_ref IS NULL;"
-    )
-    _get_all_source_records_query = b"SELECT * FROM disease_concepts;"
+        """Return all concept IDs, optionally restricted to a source."""
+        return {
+            row[0]
+            for row in self.conn.execute(
+                "SELECT concept_id FROM disease_concepts WHERE %s::text IS NULL OR source = %s",
+                (source, source),
+            )
+        }
 
     def get_all_records(
         self,
-        record_type: RecordType,
+        record_type: RecordType = RecordType.SOURCE,
         *,
         include_supplemental_mappings: bool = False,
         apply_mapping_negations: bool = False,
     ) -> Generator[dict, None, None]:
-        """Retrieve all source or normalized records. Either return all source records,
-        or all records that qualify as "normalized" (i.e., merged groups + source
-        records that are otherwise ungrouped).
-
-        For example,
-
-        .. code-block:: pycon
-
-           >>> from disease.database import create_db
-           >>> from disease.schemas import RecordType
-           >>> db = create_db()
-           >>> for record in db.get_all_records(RecordType.MERGER):
-           >>>     pass  # do something
-
-        Unlike DynamoDB, merged records are stored in a separate table from source
-        records. As a result, when fetching all normalized records, merged records are
-        return first, and iteration continues with all source records that don't
-        belong to a normalized concept group.
-
-        :param record_type: type of result to return
-        :param include_supplemental_mappings: include separately stored supplemental mappings
-            for source records only. Stored merged records remain unchanged.
-            The legacy dict conversion does not preserve mapping provenance or
-            relation detail. Defaults to False.
-        :param apply_mapping_negations: filter rejected source assertions.
-        :return: Generator that lazily provides records as they are retrieved
-        """
-        batch_size = 500
-
-        if record_type == RecordType.MERGER:
-            with self.conn.cursor() as cur:
-                results = cur.execute(self._get_all_normalized_records_query)
-                fetched = results.fetchmany(batch_size)
-                while fetched:
-                    for row in fetched:
-                        yield self._format_merged_record(row)
-                    fetched = results.fetchmany(batch_size)
-            with self.conn.cursor() as cur:
-                results = cur.execute(self._get_all_unmerged_source_records_query)
-                fetched = results.fetchmany(batch_size)
-                while fetched:
-                    for result in fetched:
-                        yield self._format_source_record(
-                            result,
-                            include_supplemental_mappings=include_supplemental_mappings,
-                            apply_mapping_negations=apply_mapping_negations,
-                        )
-                    fetched = results.fetchmany(batch_size)
+        """Stream source records or aggregate each connected component once."""
+        normalized = record_type == RecordType.MERGER
+        if normalized:
+            query = b"""
+            WITH RECURSIVE reachable(root, concept_id) AS (
+                SELECT concept_id, concept_id FROM disease_concepts
+                UNION
+                SELECT r.root, e.peer_id FROM reachable r JOIN disease_neighbors e USING (concept_id)
+            ), groups AS (SELECT concept_id, min(root) AS component FROM reachable GROUP BY concept_id)
+            SELECT component, source, data, curated_mappings, mapping_negations
+            FROM groups JOIN disease_concepts USING (concept_id) ORDER BY component, concept_id
+            """
         else:
-            with self.conn.cursor() as cur:
-                results = cur.execute(self._get_all_source_records_query)
-                fetched = results.fetchmany(batch_size)
-                while fetched:
-                    for result in fetched:
-                        yield self._format_source_record(
-                            result,
-                            include_supplemental_mappings=include_supplemental_mappings,
-                            apply_mapping_negations=apply_mapping_negations,
-                        )
-                    fetched = results.fetchmany(batch_size)
+            query = b"SELECT concept_id, source, data, curated_mappings, mapping_negations FROM disease_concepts ORDER BY concept_id"
+        with self.conn.transaction(), self.conn.cursor(name="disease_export") as cur:
+            cur.execute(query)
+            for _, group in groupby(cur, key=lambda row: row[0]):
+                members = []
+                for _, source, data, curated, rejected in group:  # noqa: B007
+                    condition = self._condition(
+                        data,
+                        curated,
+                        rejected,
+                        normalized or include_supplemental_mappings,
+                        normalized or apply_mapping_negations,
+                    )
+                    members.append(condition)
+                record = aggregate_conditions(members) if normalized else members[0]
+                yield {
+                    **mapcon_to_disease(record).model_dump(),
+                    "src_name": PREFIX_LOOKUP[
+                        coding_to_concept_id(record.primaryCoding)
+                        .split(":", 1)[0]
+                        .lower()
+                    ]
+                    if normalized
+                    else source,
+                }
 
     def add_source_metadata(self, source_name: SourceName, source: DataSet) -> None:
-        """Add new source metadata entry.
+        """Write release metadata in the source update transaction."""
+        writer = self._writer.get() or self.conn
+        writer.execute(
+            "INSERT INTO disease_sources(name, data) VALUES (%s, %s) ON CONFLICT (name) DO UPDATE SET data = excluded.data",
+            (source_name.value, Jsonb(source.model_dump(mode="json"))),
+        )
 
-        :param source_name: name of source
-        :param source: source dataset description
-        :raise DatabaseWriteException: if write fails
-        """
-        with self.conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO disease_sources(name, data) VALUES (%s, %s);",
-                [
-                    source_name.value,
-                    Jsonb(source.model_dump(exclude_unset=True, exclude_none=True)),
-                ],
-            )
-        self.conn.commit()
-
-    _add_record_query = b"""
-        INSERT INTO disease_concepts (concept_id, source, data, curated_mappings, mapping_negations)
-        VALUES (%s, %s, %s, %s, %s);
-    """
-    _insert_label_query = (
-        b"INSERT INTO disease_labels (label, concept_id) VALUES (%s, %s)"
-    )
-    _insert_alias_query = (
-        b"INSERT INTO disease_aliases (alias, concept_id) VALUES (%s, %s)"
-    )
     _insert_xref_query = b"INSERT INTO disease_xrefs (xref, concept_id, is_supplemental, is_negated) VALUES (%s, %s, %s, %s)"
-    _insert_assoc_query = b"INSERT INTO disease_associations (associated_with, concept_id, is_negated) VALUES (%s, %s, %s)"
+    _insert_assoc_query = b"INSERT INTO disease_associations (associated_with, concept_id, is_supplemental, is_negated) VALUES (%s, %s, %s, %s)"
 
     def add_record(
         self,
@@ -582,212 +448,96 @@ class PostgresDatabase(AbstractDatabase):
         supplemental_mappings: list[ConceptMapping] | None = None,
         mapping_negations: list[ConceptMapping] | None = None,
     ) -> None:
-        """Add a source-derived record with separately stored supplemental mappings.
-
-        :param disease: source-derived disease record, including source-provided
-            mappings only
-        :param src_name: name of source for record
-        :param supplemental_mappings: supplemental mappings to store separately from the
-            source record. Supplemental exact matches are indexed as supplemental xrefs.
-        :param mapping_negations: curated rejections of source assertions.
-        """
-        concept_id = disease.id
-        corrected = self._without_negated_mappings(disease, mapping_negations or [])
-        accepted = {id(mapping) for mapping in corrected.mappings or []}
-        with self.conn.cursor() as cur:
-            try:
+        """Store one source condition and its references atomically."""
+        concept_id = coding_to_concept_id(disease.primaryCoding)
+        writer = self._writer.get() or self.conn
+        rejected = {
+            (coding_to_concept_id(m.coding).lower(), m.relation)
+            for m in mapping_negations or []
+        }
+        with writer.transaction(), writer.cursor() as cur:
+            cur.execute(
+                """INSERT INTO disease_concepts (concept_id, source, data, curated_mappings, mapping_negations)
+                           VALUES (%s, %s, %s, %s, %s) ON CONFLICT (concept_id) DO NOTHING""",
+                (
+                    concept_id,
+                    src_name.value,
+                    Jsonb(disease.model_dump(mode="json")),
+                    Jsonb(
+                        [m.model_dump(mode="json") for m in supplemental_mappings or []]
+                    ),
+                    Jsonb([m.model_dump(mode="json") for m in mapping_negations or []]),
+                ),
+            )
+            if not cur.rowcount:
+                return
+            if disease.name:
                 cur.execute(
-                    self._add_record_query,
-                    [
-                        concept_id,
-                        src_name.value,
-                        Jsonb(
-                            disease.model_dump(exclude_unset=True, exclude_none=True)
-                        ),
-                        Jsonb(
-                            [
-                                mapping.model_dump(
-                                    mode="json", exclude_unset=True, exclude_none=True
-                                )
-                                for mapping in (supplemental_mappings or [])
-                            ]
-                        ),
-                        Jsonb(
-                            [
-                                row.model_dump(mode="json")
-                                for row in mapping_negations or []
-                            ]
-                        ),
-                    ],
+                    "INSERT INTO disease_labels(label, concept_id) VALUES (%s, %s)",
+                    (disease.name.strip(), concept_id),
                 )
-                cur.execute(self._insert_label_query, [disease.name, concept_id])
-                if disease.aliases:
-                    for a in disease.aliases:
-                        cur.execute(self._insert_alias_query, [a, concept_id])
-                if disease.mappings:
-                    for m in disease.mappings:
-                        negated = id(m) not in accepted
-                        if m.relation == Relation.EXACT_MATCH:
-                            cur.execute(
-                                self._insert_xref_query,
-                                [
-                                    coding_to_concept_id(m.coding),
-                                    concept_id,
-                                    False,
-                                    negated,
-                                ],
-                            )
-                        else:
-                            cur.execute(
-                                self._insert_assoc_query,
-                                [coding_to_concept_id(m.coding), concept_id, negated],
-                            )
-
-                for m in supplemental_mappings or []:
-                    if m.relation == Relation.EXACT_MATCH:
-                        term = coding_to_concept_id(m.coding)
-                        cur.execute(
-                            self._insert_xref_query, [term, concept_id, True, False]
-                        )
-                self.conn.commit()
-            except UniqueViolation:
-                _logger.error("Record with ID %s already exists", concept_id)  # noqa: TRY400
-                self.conn.rollback()
-
-    _add_merged_record_query = (
-        b"""INSERT INTO disease_merged (concept_id, data) VALUES (%s, %s);"""
-    )
-
-    def add_merged_record(self, record: Condition) -> None:
-        """Add merged record to database.
-
-        :param record: merged record to add
-        """
-        with self.conn.cursor() as cur:
-            cur.execute(
-                self._add_merged_record_query,
-                [
-                    record.id,
-                    Jsonb(record.model_dump(exclude_none=True, exclude_unset=True)),
-                ],
+            cur.executemany(
+                "INSERT INTO disease_aliases(alias, concept_id) VALUES (%s, %s)",
+                [(alias.strip(), concept_id) for alias in disease.aliases or []],
             )
-            self.conn.commit()
+            for supplemental, mappings in (
+                (False, disease.mappings or []),
+                (True, supplemental_mappings or []),
+            ):
+                for m in mappings:
+                    term = coding_to_concept_id(m.coding)
+                    sql = (
+                        self._insert_xref_query
+                        if m.relation == Relation.EXACT_MATCH
+                        else self._insert_assoc_query
+                    )
+                    cur.execute(
+                        sql,
+                        (
+                            term,
+                            concept_id,
+                            supplemental,
+                            not supplemental and (term.lower(), m.relation) in rejected,
+                        ),
+                    )
 
-    _update_merge_ref_query = b"""
-    UPDATE disease_concepts
-    SET merge_ref = %(merge_ref)s
-    WHERE concept_id = %(concept_id)s;
-    """
-
-    def update_merge_ref(self, concept_id: str, merge_ref: Any) -> None:  # noqa: ANN401
-        """Update the merged record reference of an individual record to a new value.
-
-        :param concept_id: record to update
-        :param merge_ref: new ref value
-        :raise DatabaseWriteException: if attempting to update non-existent record
-        """
-        with self.conn.cursor() as cur:
-            cur.execute(
-                self._update_merge_ref_query,
-                {"merge_ref": merge_ref, "concept_id": concept_id},
+    @staticmethod
+    def _delete_sources(
+        writer: psycopg.Connection, sources: Collection[SourceName]
+    ) -> None:
+        names = list(sources)
+        for table in (
+            "disease_labels",
+            "disease_aliases",
+            "disease_xrefs",
+            "disease_associations",
+        ):
+            writer.execute(
+                psycopg.sql.SQL(
+                    "DELETE FROM {} r USING disease_concepts c WHERE r.concept_id=c.concept_id AND c.source=ANY(%s::text[])"
+                ).format(psycopg.sql.Identifier(table)),
+                (names,),
             )
-            row_count = cur.rowcount
-            self.conn.commit()
-
-        # UPDATE will fail silently unless we check the # of affected rows
-        if row_count < 1:
-            msg = f"No such record exists for primary key {concept_id}"
-            raise DatabaseWriteException(msg)
-
-    def delete_normalized_concepts(self) -> None:
-        """Remove merged records from the database. Use when performing a new update
-        of normalized data.
-
-        It would be faster to drop the entire table and do a cascading delete onto the
-        merge_ref column in disease_concepts, but that requires an exclusive access lock
-        on the DB, which can be annoying (ie you couldn't have multiple processes
-        accessing it, or PgAdmin, etc...). Instead, we'll take down each merge table
-        dependency and rebuild afterwards.
-
-        :raise DatabaseReadException: if DB client requires separate read calls and
-            encounters a failure in the process
-        :raise DatabaseWriteException: if deletion call fails
-        """
-        with self.conn.cursor() as cur:
-            cur.execute((SCRIPTS_DIR / "delete_normalized_concepts.sql").read_bytes())
-        self.conn.commit()
-
-    _drop_aliases_query = b"""
-    DELETE FROM disease_aliases WHERE id IN (
-        SELECT da.id FROM disease_aliases da LEFT JOIN disease_concepts dc
-            ON dc.concept_id = da.concept_id
-        WHERE dc.source = %s
-    );
-    """
-    _drop_associations_query = b"""
-    DELETE FROM disease_associations WHERE id IN (
-        SELECT da.id FROM disease_associations da LEFT JOIN disease_concepts dc
-            ON dc.concept_id = da.concept_id
-        WHERE dc.source = %s
-    );
-    """
-    _drop_labels_query = b"""
-    DELETE FROM disease_labels WHERE id IN (
-        SELECT ds.id FROM disease_labels ds LEFT JOIN disease_concepts dc
-            ON dc.concept_id = ds.concept_id
-        WHERE dc.source = %s
-    );
-    """
-    _drop_xrefs_query = b"""
-    DELETE FROM disease_xrefs WHERE id IN (
-        SELECT dx.id FROM disease_xrefs dx LEFT JOIN disease_concepts dc
-            ON dc.concept_id = dx.concept_id
-        WHERE dc.source = %s
-    );
-    """
-    _drop_concepts_query = b"DELETE FROM disease_concepts WHERE source = %s;"
-    _drop_source_query = b"DELETE FROM disease_sources ds WHERE ds.name = %s;"
+        writer.execute(
+            "DELETE FROM disease_concepts WHERE source=ANY(%s::text[])", (names,)
+        )
+        writer.execute(
+            "DELETE FROM disease_sources WHERE name=ANY(%s::text[])", (names,)
+        )
 
     def delete_source(self, src_name: SourceName) -> None:
-        """Delete all data for a source. Use when updating source data.
-
-        All of the foreign key relations make deletes *extremely* slow, so this method
-        drops and then re-adds them once deletes are finished. This makes it a little
-        brittle, and it'd be nice to revisit in the future to perform as a single
-        atomic transaction.
-
-        Refreshing the materialized view at the end might be redundant, because
-        this method will almost always be called right before more data is written,
-        but it's probably necessary just in case that doesn't happen.
-
-        :param src_name: name of source to delete
-        :raise DatabaseWriteException: if deletion call fails
-        """
-        with self.conn.cursor() as cur:
-            cur.execute(self._drop_aliases_query, [src_name.value])
-            cur.execute(self._drop_associations_query, [src_name.value])
-            cur.execute(self._drop_labels_query, [src_name.value])
-            cur.execute(self._drop_xrefs_query, [src_name.value])
-        self._drop_fkeys()
-        self._drop_indexes()
-
-        with self.conn.cursor() as cur:
-            cur.execute(self._drop_concepts_query, [src_name.value])
-            cur.execute(self._drop_source_query, [src_name.value])
-            self.conn.commit()
-
-        self._add_fkeys()
-        self._add_indexes()
+        """Remove records owned by the source, preserving incoming assertions."""
+        writer = self._writer.get() or self.conn
+        with writer.transaction():
+            writer.execute("LOCK TABLE disease_sources IN SHARE ROW EXCLUSIVE MODE")
+            self._delete_sources(writer, [src_name])
 
     def complete_write_transaction(self) -> None:
-        """Conclude transaction or batch writing if relevant."""
-        self.conn.commit()
+        """Standalone operations commit immediately. Batch writes publish on context exit."""
 
     def close_connection(self) -> None:
-        """Perform any manual connection closure procedures if necessary."""
-        if not self.conn.closed:
-            self.conn.commit()
-            self.conn.close()
+        """Close the database connection."""
+        self.conn.close()
 
     def load_from_remote(self, url: str | None) -> None:
         """Load DB from remote dump. Warning: Deletes all existing data. If not
@@ -830,6 +580,8 @@ class PostgresDatabase(AbstractDatabase):
         if result != 0:
             msg = f"System call '{result}' returned failing exit code."
             raise DatabaseException(msg)
+
+        self.initialize_db()
 
     def export_db(self, output_directory: Path) -> None:
         """Dump DB to specified location.

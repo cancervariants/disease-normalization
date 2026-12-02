@@ -68,13 +68,14 @@ Finalize membership against the complete set of surviving and newly loaded conce
 
 ### DynamoDB implementation
 
-DynamoDB uses three item types for these retrieval paths.
+DynamoDB stores each generation under a distinct partition key prefix. The examples omit that prefix. The source partition supports strongly consistent enumeration during source replacement.
 
 | Item type | Example partition key | Example sort key | Contents |
 | --- | --- | --- | --- |
-| Source record | `CONCEPT#mondo:0007254` | `RECORD` | The source `Condition` and its separately stored mapping additions and negations. |
-| Reference | `TERM#breast cancer` or `TERM#mondo:0007254` | `LABEL#mondo:0007254` or `CONCEPT_ID#mondo:0007254`, respectively | The source concept ID, match type, Boolean attributes `is_supplemental` and `is_negated`, and any source or ranking information needed to filter or rank candidates. All reference types for a normalized term share its partition. |
-| Membership entry | `CONCEPT#mondo:0007254` | `MEMBERSHIP` | The IDs of all other members of the concept's connected component. Omit the entry for a singleton. |
+| Source metadata | `SOURCE#mondo` | `METADATA` | The source dataset and its release metadata. |
+| Source record | `SOURCE#mondo` | `RECORD#mondo:0007254` | The source `Condition` and its separately stored mapping additions and negations. |
+| Reference | `TERM#breast cancer` or `TERM#mondo:0007254` | `label#0##mondo:0007254` or `concept_id#0##mondo:0007254`, respectively | The source concept ID, match type, Boolean attributes `is_supplemental` and `is_negated`, and any source or ranking information needed to filter or rank candidates. All reference types for a normalized term share its partition. |
+| Membership entry | `CONCEPT#mondo:0007254` | `MEMBERSHIP` | The IDs and owning sources of the other members, so each source record can be fetched by primary key. Omit the entry for a singleton. |
 
 Set `is_supplemental` on references from supplemental assertions and `is_negated` on references from source assertions targeted by curated negations. Keep the negated reference items for source-view lookups. When source and supplemental assertions produce the same term, match type, and target, give their reference items distinct sort keys using provenance or assertion suffixes. Apply the flags before deduplicating matches or choosing a winner so an eligible assertion can still match when another assertion is filtered out.
 
@@ -89,9 +90,9 @@ Set `is_supplemental` on references from supplemental assertions and `is_negated
 2. `GetItem` the winning concept's membership entry. Add the winning ID to the peer IDs. If the entry is absent, use the winning ID alone.
 3. `BatchGetItem` the source records for those IDs and return their conditions with the winning match type.
 
-An empty reference lookup ends either path immediately. The counts describe the common case. Reference pagination, batch size limits, and retries for unprocessed keys can add physical requests.
+An empty reference lookup ends either path immediately. The counts assume the request has read the active generation pointer (`DATABASE` / `ACTIVE`), which it also uses for source metadata. Reference pagination, batch size limits, and retries for unprocessed keys can add physical requests.
 
-Store `src_name` on every source metadata, record, reference, and membership item so the existing `src_index` can enumerate items by owner. For a full load, build a fresh generation. For a partial replacement or deletion, carry forward metadata, records, and references owned by unselected sources. Rebuild the ID-only membership index once from the complete staged dataset. Write a peer list for every member of every multi-record component, including members owned by unchanged sources. Starting with an empty membership index clears obsolete peer lists when groups split or become singletons. Recompute any grouped-match ranking flags on surviving reference items before publishing the generation. Pin each lookup to one published generation.
+Store `src_name` on every source metadata, record, reference, and membership item so the existing `src_index` can enumerate items by owner. For a full load, build a fresh generation. For a partial replacement or deletion, carry forward the metadata and records owned by unselected sources and regenerate their references. Rebuild the ID-only membership index once from the complete staged dataset. Write a peer list for every member of every multi-record component, including members owned by unchanged sources. Starting with an empty membership index clears obsolete peer lists when groups split or become singletons. Recompute any grouped-match ranking flags on surviving reference items before publishing the generation. Pin each lookup to one published generation.
 
 ### PostgreSQL implementation
 

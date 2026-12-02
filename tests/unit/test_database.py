@@ -8,12 +8,13 @@ from collections import defaultdict
 from collections.abc import Generator
 
 import pytest
+from ga4gh.core.models import ConceptMapping, Relation
 from ga4gh.va_spec.base import Condition, DataSet
 
 from disease.config import get_config
 from disease.database import create_db
 from disease.database.database import AbstractDatabase
-from disease.schemas import PREFIX_LOOKUP, MatchType, RecordType, SourceName
+from disease.schemas import PREFIX_LOOKUP, MatchType, RecordType, RefType, SourceName
 
 IS_DDB = not get_config().db_url.lower().startswith("postgres")
 IS_TEST_ENV = get_config().test
@@ -137,7 +138,7 @@ def test_get_all_records(
         src_name = PREFIX_LOOKUP[concept_id.split(":", 1)[0].lower()]
         db.add_record(disease, SourceName(src_name))
 
-    result = list(db.get_all_records(RecordType.IDENTITY))
+    result = list(db.get_all_records(RecordType.SOURCE))
     assert len(result) == len(diseases)
     assert {r["concept_id"] for r in result} == set(diseases)
 
@@ -185,3 +186,63 @@ def test_delete_source(
         db.delete_source(source)
         remaining_sources.discard(source)
         assert_remaining_sources(remaining_sources)
+
+
+@pytest.mark.skipif(not IS_TEST_ENV, reason="requires a test database")
+def test_cross_source_membership(
+    db: AbstractDatabase,
+    diseases: dict[str, Condition],
+    sources: dict[SourceName, DataSet],
+):
+    """A curated edge can bridge two unchanged sources until its owner is deleted."""
+    left = diseases["mondo:0005072"].model_copy(update={"mappings": []})
+    right = diseases["ncit:C3270"].model_copy(update={"mappings": []})
+    left_xref = ConceptMapping(coding=left.primaryCoding, relation=Relation.EXACT_MATCH)
+    right_xref = ConceptMapping(
+        coding=right.primaryCoding, relation=Relation.EXACT_MATCH
+    )
+    bridge = diseases["DOID:769"].model_copy(
+        update={"mappings": [left_xref, right_xref]}
+    )
+    with db.source_update([SourceName.MONDO, SourceName.NCIT, SourceName.DO]):
+        for source in (SourceName.MONDO, SourceName.NCIT, SourceName.DO):
+            db.add_source_metadata(source, sources[source])
+        db.add_record(left, SourceName.MONDO)
+        db.add_record(right, SourceName.NCIT)
+        db.add_record(bridge, SourceName.DO, mapping_negations=[right_xref])
+
+    assert db.get_source_records(right.id, ref_type=RefType.XREFS) == {}
+    assert db.get_source_records(
+        right.id,
+        ref_type=RefType.XREFS,
+        apply_mapping_negations=False,
+        include_supplemental_mappings=False,
+    )[SourceName.DO][MatchType.XREF] == [bridge]
+    assert db.get_normalization_members(right.id) == (MatchType.CONCEPT_ID, [right])
+
+    with db.source_update([SourceName.DO]):
+        db.add_source_metadata(SourceName.DO, sources[SourceName.DO])
+        db.add_record(
+            bridge,
+            SourceName.DO,
+            mapping_negations=[right_xref],
+            supplemental_mappings=[right_xref],
+        )
+        db.complete_write_transaction()
+        assert db.get_normalization_members(right.id)[1] == [right]
+
+    for term in (left.id, bridge.id, right.id):
+        kind, members = db.get_normalization_members(term)
+        assert kind == MatchType.CONCEPT_ID
+        assert {m.id for m in members} == {left.id, bridge.id, right.id}
+    assert (
+        db.get_source_records(
+            right.id, ref_type=RefType.XREFS, include_supplemental_mappings=False
+        )
+        == {}
+    )
+
+    db.delete_source(SourceName.DO)
+    assert db.get_normalization_members(left.id)[1] == [left]
+    assert db.get_normalization_members(right.id)[1] == [right]
+    assert db.get_normalization_members(bridge.id) == (MatchType.NO_MATCH, [])
