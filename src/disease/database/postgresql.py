@@ -11,7 +11,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from itertools import groupby
 from pathlib import Path
-from threading import RLock
 
 import psycopg
 import requests
@@ -82,7 +81,6 @@ class PostgresDatabase(AbstractDatabase):
         self._conninfo = conninfo
         self.conn = psycopg.connect(conninfo, autocommit=True)
         self._writer = ContextVar("source_update", default=None)
-        self._read_lock = RLock()
         self.initialize_db()
 
         atexit.register(self.close_connection)
@@ -194,15 +192,6 @@ class PostgresDatabase(AbstractDatabase):
                 self.conn.execute((SCRIPTS_DIR / "create_tables.sql").read_bytes())
             self.conn.execute((SCRIPTS_DIR / "add_indexes.sql").read_bytes())
             self.conn.execute((SCRIPTS_DIR / "create_views.sql").read_bytes())
-
-    @contextmanager
-    def read_snapshot(self) -> Generator[None, None, None]:
-        """Read the response and its metadata from the same committed snapshot."""
-        with self._read_lock, self.conn.transaction():
-            self.conn.execute(
-                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
-            )
-            yield
 
     @contextmanager
     def source_update(

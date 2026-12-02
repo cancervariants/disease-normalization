@@ -8,7 +8,7 @@ database connection.
 import abc
 import sys
 from collections.abc import Collection, Generator
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager
 from enum import StrEnum
 from os import environ
 
@@ -183,10 +183,6 @@ class AbstractDatabase(abc.ABC):
             not in rejected
         ]
         return concept.model_copy(update={"mappings": mappings or None})
-
-    def read_snapshot(self) -> AbstractContextManager:
-        """Keep related reads consistent for one service request."""
-        return nullcontext()
 
     def source_update(self, sources: Collection[SourceName]) -> AbstractContextManager:
         """Replace the selected releases atomically on successful context exit."""

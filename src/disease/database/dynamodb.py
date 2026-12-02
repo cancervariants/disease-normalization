@@ -7,7 +7,6 @@ import logging
 from collections import defaultdict
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
-from contextvars import ContextVar
 from functools import lru_cache
 from hashlib import sha256
 from os import environ
@@ -109,7 +108,6 @@ class DynamoDbDatabase(AbstractDatabase):
         self._replaced: set[SourceName] = set()
         self._written: set[tuple[SourceName, str]] = set()
         self._managed = False
-        self._snapshot: ContextVar[str] = ContextVar("disease_read_generation")
 
     def list_tables(self) -> list[str]:
         """Return names of tables in database.
@@ -467,19 +465,7 @@ class DynamoDbDatabase(AbstractDatabase):
                         }
                     )
 
-    @contextmanager
-    def read_snapshot(self) -> Generator[None, None, None]:
-        """Pin all database reads in this service request to one publication."""
-        token = self._snapshot.set(self._read_generation() or "")
-        try:
-            yield
-        finally:
-            self._snapshot.reset(token)
-
     def _read_generation(self) -> str | None:
-        snapshot = self._snapshot.get(None)
-        if snapshot is not None:
-            return snapshot or None
         if self._stage and not self._managed:
             self.complete_write_transaction()
         return self._active_generation()

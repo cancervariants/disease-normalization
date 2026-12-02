@@ -129,10 +129,6 @@ class QueryHandler:
         :raises InvalidParameterException: if both incl and excl args are
             provided, or if invalid source names are given.
         """
-        with self.db.read_snapshot():
-            return self._search(query_str, incl, excl)
-
-    def _search(self, query_str: str, incl: str, excl: str) -> SearchService:
         sources = {
             k: v
             for k, v in SOURCES_LOWER_LOOKUP.items()
@@ -241,10 +237,9 @@ class QueryHandler:
             return NormalizationService(**response)
         query_str = query.lower().strip()
 
-        with self.db.read_snapshot():
-            match_type, members = self.db.get_normalization_members(query_str)
-            if members:
-                response["match_type"] = match_type
-                response["disease"] = aggregate_conditions(members)
-                response = self._add_merged_meta(response)
+        match_type, members = self.db.get_normalization_members(query_str)
+        if members:
+            response["match_type"] = match_type
+            response["disease"] = aggregate_conditions(members)
+            response = self._add_merged_meta(response)
         return NormalizationService(**response)
