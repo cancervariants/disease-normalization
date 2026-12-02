@@ -19,7 +19,6 @@ from ga4gh.va_spec.base import Condition, DataSet
 from disease.config import get_config
 from disease.schemas import (
     MatchType,
-    RecordType,
     RefType,
     ServiceEnvironment,
     SourceMeta,
@@ -204,14 +203,12 @@ class AbstractDatabase(abc.ABC):
     @abc.abstractmethod
     def get_all_records(
         self,
-        record_type: RecordType,
         *,
         include_supplemental_mappings: bool = False,
         apply_mapping_negations: bool = False,
     ) -> Generator[dict, None, None]:
-        """Retrieve all source or normalized records. Either return all source records,
-        or all records that qualify as "normalized" (i.e., merged groups + source
-        records that are otherwise ungrouped).
+        """Retrieve all source or normalized records.
+
         For example,
 
         .. code-block:: pycon
@@ -222,7 +219,6 @@ class AbstractDatabase(abc.ABC):
            >>> for record in db.get_all_records(RecordType.MERGER):
            >>>     pass  # do something
 
-        :param record_type: type of result to return
         :param include_supplemental_mappings: include separately stored supplemental mappings
             for source records only. Stored merged records remain unchanged.
             The legacy dict conversion does not preserve mapping provenance or
