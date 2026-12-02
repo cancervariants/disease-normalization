@@ -6,7 +6,7 @@
 
 ## Context
 
-Currently, we store "source records" and "merged records", consisting of the combination of properties from source records that share a common xref grouping (undirected subgraph of xrefs). Data import consists of loading source records first, then creating merged/aggregated records after all source records are loaded.
+Currently, we store source records and merged records. The import builds groups from direct exact-match mappings on MONDO records, then stores the combined properties of each group as a merged record.
 
 * This adds a bunch of time. We effectively have to load data, then download it again, then load it again in a merged fashion.
 * This duplicates data. That's less ideal from a defensive programming perspective (data sync issues?)
@@ -16,8 +16,9 @@ Currently, we store "source records" and "merged records", consisting of the com
 
 ## Decision
 
-Don't merge data in a separate step, but rather, do it on-demand. When a user provides a query, figure out the relevant source record(s) and aggregate the response on-the-fly.
+Aggregate normalized responses on demand. The database resolves the search term and retrieves the source conditions. A separate function aggregates those conditions into the normalized response and selects its primary concept ID using the existing aggregation priority.
 
+A normalization group is a connected component of the undirected graph of effective exact-match XREFs. Vertices are loaded source concepts. Apply the supplemental mappings and negations from [ADR-002](002-sssom-mappings.md) before determining whether an edge exists. An XREF to an unloaded concept can remain in a source record's mappings. It cannot connect two loaded concepts. Any member can be used to retrieve the same component, and an isolated concept forms a singleton group.
 
 ## Consequences
 
@@ -30,7 +31,60 @@ Previously, a normalized lookup would go like
 2. Resolve reference from that record to its normalized concept: `get_record_by_id` returns a `merge_ref` as part of the object response
 3. Get the normalized concept: `get_record_by_id` with a `merge=True` arg, retrieving the object that is constructed as part of the merge/aggregation step in ETL.
 
-Instead, <figuring this out>
+The database should expose two retrieval methods (roughly like the following):
 
-* new DB internal architecture -- should a source record also include values for every other concept that it's an exactMatch to? should there just be a separate table with exactMatch mappings? This is sort of a "graph walk" problem but I'm not sure how to minimize the # of queries in a dynamodb context.
-* new DB API: just `get_source_record` and `get_normalized_record`? or something like... given a query string, return all of the possible records, their associated records, etc and let the caller sort/combine/filter them?
+```python
+def get_source_records(
+    term: str,
+    *,
+    ref_type: RefType | None = None,
+    include_supplemental_mappings: bool = True,
+    apply_mapping_negations: bool = True,
+    sources: list[SourceName] | None = None,
+) -> dict[SourceName, dict[MatchType, list[Condition]]]:
+    """Return all matching source Conditions, grouped by source and match type."""
+
+def get_normalization_members(term: str) -> tuple[MatchType, list[Condition]]:
+    """Return the winning match type and the Conditions in its group.
+
+    Return NO_MATCH and an empty list when the term has no match.
+    The caller aggregates the Conditions into a single concept.
+    """
+```
+
+Normalization resolves references, selects members, and returns conditions using the augmented mapping view.
+
+### DynamoDB implementation
+
+DynamoDB uses three item types for these retrieval paths.
+
+| Item type | Example partition key | Example sort key | Contents |
+| --- | --- | --- | --- |
+| Source record | `CONCEPT#mondo:0007254` | `RECORD` | The source `Condition` and its separately stored mapping additions and negations. |
+| Reference | `TERM#breast cancer` or `TERM#mondo:0007254` | `LABEL#mondo:0007254` or `CONCEPT_ID#mondo:0007254`, respectively | The source concept ID, match type, and any source, mapping-view, and ranking information needed to filter or rank candidates. All reference types for a normalized term share its partition. |
+| Membership entry | `CONCEPT#mondo:0007254` | `MEMBERSHIP` | The IDs of all other members of the concept's connected component. Omit the entry for a singleton. |
+
+`get_source_records` uses two read steps:
+
+1. `Query` the normalized term's reference partition for all applicable matches. Apply the requested source and reference filters and retain the match types.
+2. `BatchGetItem` the distinct matching source concept IDs and group the returned conditions by source and match type.
+
+`get_normalization_members` uses three read steps:
+
+1. `Query` the normalized term's reference partition and select the best match locally. If the ranking policy retains the preference for grouped matches, store whether each candidate has peers on its reference items so the resolver can rank candidates from those items alone.
+2. `GetItem` the winning concept's membership entry. Add the winning ID to the peer IDs. If the entry is absent, use the winning ID alone.
+3. `BatchGetItem` the source records for those IDs and return their conditions with the winning match type.
+
+An empty reference lookup ends either path immediately. The counts describe the common case. Reference pagination, batch size limits, and retries for unprocessed keys can add physical requests.
+
+During import, rebuild the ID-only membership index when the effective graph changes. This covers changes to the loaded concept set and mapping changes that join or split components. Updates to labels, aliases, or other properties can update the affected source and reference items without rebuilding membership. If imports run alongside live reads, publish source records, references, and membership as a completed generation and pin each lookup to that generation.
+
+### PostgreSQL implementation
+
+Remove `disease_merged` and `disease_concepts.merge_ref` once reads use the new API.
+
+Both retrieval methods can resolve a term with a `UNION ALL` over the indexed lookups in `disease_concepts`, `disease_labels`, `disease_aliases`, `disease_xrefs`, and `disease_associations`. Each branch yields a concept ID and match type and applies the relevant reference filters, including the mapping view. For `get_source_records`, join the distinct matching concept IDs to `disease_concepts` and retain the match types for grouping the results.
+
+For `get_normalization_members`, use a single SQL statement to rank the candidates, traverse the winning concept's component, and join the resulting IDs to `disease_concepts`. A recursive CTE starts with the winning ID and follows effective exact-match rows in `disease_xrefs` in both directions. Join each XREF target to a loaded concept using the case-insensitive concept ID index. Apply the augmented mapping rules to each assertion before treating it as an edge. Use `UNION` on concept IDs in the recursive CTE so cycles terminate and each member is fetched once. The existing `lower(xref)` index supports incoming lookups. Add an index on `disease_xrefs.concept_id` for outgoing lookups. If ranking retains the preference for grouped matches, an existence check for an effective edge to another loaded concept determines whether a candidate has peers.
+
+Publish changes to source records and reference rows in the same transaction. The recursive query sees the component implied by the committed rows in its statement snapshot, so imports can add or remove edges without maintaining a separate membership index. Read cost depends on the size of the component and the XREF rows examined during traversal.
