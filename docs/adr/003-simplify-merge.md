@@ -52,7 +52,9 @@ def get_normalization_members(term: str) -> tuple[MatchType, list[Condition]]:
     """
 ```
 
-Normalization resolves references, selects members, and returns conditions using the augmented mapping view.
+The flags on `get_source_records` apply both to reference matching and to the mappings in the returned conditions. With `include_supplemental_mappings=False`, exclude references derived from supplemental mappings, including curated additions. With `apply_mapping_negations=True`, exclude references derived from source assertions targeted by curated negations. Setting both flags to `False` gives the source view, including the original XREFs that curation rejects. For example, if a source supplies an exact-match XREF and curation negates it, the XREF can still match with `apply_mapping_negations=False`.
+
+Normalization resolves references, selects members, and returns conditions using the augmented mapping view. It includes supplemental mappings and applies negations.
 
 ### DynamoDB implementation
 
@@ -61,8 +63,10 @@ DynamoDB uses three item types for these retrieval paths.
 | Item type | Example partition key | Example sort key | Contents |
 | --- | --- | --- | --- |
 | Source record | `CONCEPT#mondo:0007254` | `RECORD` | The source `Condition` and its separately stored mapping additions and negations. |
-| Reference | `TERM#breast cancer` or `TERM#mondo:0007254` | `LABEL#mondo:0007254` or `CONCEPT_ID#mondo:0007254`, respectively | The source concept ID, match type, and any source, mapping-view, and ranking information needed to filter or rank candidates. All reference types for a normalized term share its partition. |
+| Reference | `TERM#breast cancer` or `TERM#mondo:0007254` | `LABEL#mondo:0007254` or `CONCEPT_ID#mondo:0007254`, respectively | The source concept ID, match type, Boolean attributes `is_supplemental` and `is_negated`, and any source or ranking information needed to filter or rank candidates. All reference types for a normalized term share its partition. |
 | Membership entry | `CONCEPT#mondo:0007254` | `MEMBERSHIP` | The IDs of all other members of the concept's connected component. Omit the entry for a singleton. |
+
+Set `is_supplemental` on references from supplemental assertions and `is_negated` on references from source assertions targeted by curated negations. Keep the negated reference items for source-view lookups. When source and supplemental assertions produce the same term, match type, and target, give their reference items distinct sort keys using provenance or assertion suffixes. Apply the flags before deduplicating matches or choosing a winner so an eligible assertion can still match when another assertion is filtered out.
 
 `get_source_records` uses two read steps:
 
@@ -84,6 +88,8 @@ During import, rebuild the ID-only membership index when the effective graph cha
 Remove `disease_merged` and `disease_concepts.merge_ref` once reads use the new API.
 
 Both retrieval methods can resolve a term with a `UNION ALL` over the indexed lookups in `disease_concepts`, `disease_labels`, `disease_aliases`, `disease_xrefs`, and `disease_associations`. Each branch yields a concept ID and match type and applies the relevant reference filters, including the mapping view. For `get_source_records`, join the distinct matching concept IDs to `disease_concepts` and retain the match types for grouping the results.
+
+Use the existing Boolean columns `is_supplemental` and `is_negated` on `disease_xrefs` and `disease_associations` to mark supplemental assertions and source assertions targeted by negations. Preserve those source rows for source-view lookups. Apply `NOT is_supplemental` when supplemental mappings are disabled and `NOT is_negated` when negations are applied. Filter each assertion row before deduplication or ranking. Normalization applies the augmented-view filters to both reference matching and XREF traversal.
 
 For `get_normalization_members`, use a single SQL statement to rank the candidates, traverse the winning concept's component, and join the resulting IDs to `disease_concepts`. A recursive CTE starts with the winning ID and follows effective exact-match rows in `disease_xrefs` in both directions. Join each XREF target to a loaded concept using the case-insensitive concept ID index. Apply the augmented mapping rules to each assertion before treating it as an edge. Use `UNION` on concept IDs in the recursive CTE so cycles terminate and each member is fetched once. The existing `lower(xref)` index supports incoming lookups. Add an index on `disease_xrefs.concept_id` for outgoing lookups. If ranking retains the preference for grouped matches, an existence check for an effective edge to another loaded concept determines whether a candidate has peers.
 
