@@ -56,6 +56,16 @@ The flags on `get_source_records` apply both to reference matching and to the ma
 
 Normalization resolves references, selects members, and returns conditions using the augmented mapping view. It includes supplemental mappings and applies negations.
 
+### Loading, replacing, and deleting sources
+
+Updates are infrequent and usually replace all sources together. Treat the selected releases as one batch. A full load starts from an empty dataset. A partial load carries forward the unselected sources and replaces each selected source in full, so records and aliases dropped from a release disappear. Load source metadata, conditions, and their mapping additions and negations before finalizing membership. The source update includes this finalization, so operators can retire the separate `--normalize` step.
+
+Every source concept has one owning `SourceName`. Its references, including those derived from curated assertions about that concept, inherit that owner. A stored membership entry belongs to the source of the concept used as its key. Its peer IDs may span any number of sources. The connected component itself has no owner. For example, if a DO record asserts an XREF to an NCIt ID, DO owns the XREF lookup entry, even when that NCIt ID is the search term.
+
+`delete_source(source)` removes the source's metadata, concepts, references, and stored membership entries. Deleting an absent source is a no-op. References asserted by surviving sources remain searchable, but a deleted concept cannot appear in a normalization group. For example, suppose a DO concept is the only connection between a MONDO concept and an NCIt concept. Deleting DO splits the group into two singletons. Both surviving concepts lose their membership entries even though neither source was reloaded.
+
+Finalize membership against the complete set of surviving and newly loaded concepts and their effective XREFs. This handles joins, splits, and assertions whose targets become available for the first time, regardless of load order. A standalone deletion is a complete update. When deletion is part of replacing a release, finalize once after all replacements have loaded. Publish records, references, and membership together so an interrupted replacement can be retried while readers use the previous dataset.
+
 ### DynamoDB implementation
 
 DynamoDB uses three item types for these retrieval paths.
@@ -81,7 +91,7 @@ Set `is_supplemental` on references from supplemental assertions and `is_negated
 
 An empty reference lookup ends either path immediately. The counts describe the common case. Reference pagination, batch size limits, and retries for unprocessed keys can add physical requests.
 
-During import, rebuild the ID-only membership index when the effective graph changes. This covers changes to the loaded concept set and mapping changes that join or split components. Updates to labels, aliases, or other properties can update the affected source and reference items without rebuilding membership. If imports run alongside live reads, publish source records, references, and membership as a completed generation and pin each lookup to that generation.
+Store `src_name` on every source metadata, record, reference, and membership item so the existing `src_index` can enumerate items by owner. For a full load, build a fresh generation. For a partial replacement or deletion, carry forward metadata, records, and references owned by unselected sources. Rebuild the ID-only membership index once from the complete staged dataset. Write a peer list for every member of every multi-record component, including members owned by unchanged sources. Starting with an empty membership index clears obsolete peer lists when groups split or become singletons. Recompute any grouped-match ranking flags on surviving reference items before publishing the generation. Pin each lookup to one published generation.
 
 ### PostgreSQL implementation
 
@@ -93,4 +103,4 @@ Use the existing Boolean columns `is_supplemental` and `is_negated` on `disease_
 
 For `get_normalization_members`, use a single SQL statement to rank the candidates, traverse the winning concept's component, and join the resulting IDs to `disease_concepts`. A recursive CTE starts with the winning ID and follows effective exact-match rows in `disease_xrefs` in both directions. Join each XREF target to a loaded concept using the case-insensitive concept ID index. Apply the augmented mapping rules to each assertion before treating it as an edge. Use `UNION` on concept IDs in the recursive CTE so cycles terminate and each member is fetched once. The existing `lower(xref)` index supports incoming lookups. Add an index on `disease_xrefs.concept_id` for outgoing lookups. If ranking retains the preference for grouped matches, an existence check for an effective edge to another loaded concept determines whether a candidate has peers.
 
-Publish changes to source records and reference rows in the same transaction. The recursive query sees the component implied by the committed rows in its statement snapshot, so imports can add or remove edges without maintaining a separate membership index. Read cost depends on the size of the component and the XREF rows examined during traversal.
+Use `disease_concepts.source` for ownership and require every reference row's `concept_id` to identify its owning concept, including rows in `disease_labels`. Delete references by joining through that concept, then delete its source's concepts and metadata. An XREF row belonging to another source survives deletion of its target. Publish the batch in one transaction. The recursive query sees the surviving edges between loaded concepts in its statement snapshot, so membership reflects joins and splits across all sources immediately after commit. Read cost depends on the size of the component and the XREF rows examined during traversal.
