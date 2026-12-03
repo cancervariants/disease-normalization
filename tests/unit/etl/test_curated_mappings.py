@@ -3,7 +3,7 @@
 import pytest
 from ga4gh.core.models import Relation
 
-from disease.etl import mappings
+from disease.etl import curated_mappings
 from disease.schemas import PredicateModifier
 
 HEADER = (
@@ -43,7 +43,7 @@ def test_load_and_convert(tmp_path, comment, version):
         row(comment=comment, version=version),
         row(target="ncit:C1"),
     )
-    loaded = mappings.load_mappings(path)
+    loaded = curated_mappings.load_mappings(path)
     assert list(loaded) == ["DOID:6032"]
     rows = loaded["DOID:6032"]
     assert [r.object_id for r in rows] == ["ncit:C4207", "ncit:C1"]
@@ -65,7 +65,7 @@ def test_load_and_convert(tmp_path, comment, version):
 
 def test_load_and_convert_blank_author(tmp_path):
     path = write_tsv(tmp_path / "mappings.tsv", row(author=""))
-    (loaded,) = mappings.load_mappings(path)["DOID:6032"]
+    (loaded,) = curated_mappings.load_mappings(path)["DOID:6032"]
 
     assert loaded.author_id is None
     assert {e.name: e.value for e in loaded.to_concept_mapping().extensions} == {
@@ -91,7 +91,7 @@ def test_malformed_input(tmp_path, content, message):
     path = tmp_path / "invalid.tsv"
     path.write_text(content)
     with pytest.raises(ValueError, match=message):
-        mappings.load_mappings(path)
+        curated_mappings.load_mappings(path)
 
 
 def test_positive_and_negated_mappings(tmp_path, monkeypatch):
@@ -102,9 +102,9 @@ def test_positive_and_negated_mappings(tmp_path, monkeypatch):
         row(predicate="skos:broadMatch", target="oncotree:OVT"),
         row(target="ncit:C1"),
     )
-    monkeypatch.setattr(mappings, "CURATED_MAPPINGS", path)
+    monkeypatch.setattr(curated_mappings, "CURATED_MAPPINGS", path)
 
-    negation = mappings.load_mappings(path)["DOID:6032"][0]
+    negation = curated_mappings.load_mappings(path)["DOID:6032"][0]
     assert negation.predicate_modifier == PredicateModifier.NOT
     assert negation.predicate_id == Relation.EXACT_MATCH
     assert negation.comment == "Review found a broader match"
@@ -112,7 +112,7 @@ def test_positive_and_negated_mappings(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="negated assertion"):
         negation.to_concept_mapping()
 
-    etl_mappings = mappings.get_etl_mappings()
+    etl_mappings = curated_mappings.get_etl_mappings()
     (rejected,) = etl_mappings.mapping_negations["DOID:6032"]
     assert rejected.coding.id == "ncit:C4207"
     assert rejected.relation == Relation.EXACT_MATCH
@@ -129,6 +129,6 @@ def test_unsupported_target(tmp_path, monkeypatch, modifier):
     path = write_tsv(
         tmp_path / "curated.tsv", row(target="unknown:1", modifier=modifier)
     )
-    monkeypatch.setattr(mappings, "CURATED_MAPPINGS", path)
+    monkeypatch.setattr(curated_mappings, "CURATED_MAPPINGS", path)
     with pytest.raises(ValueError, match="Unsupported mapping target"):
-        mappings.get_etl_mappings()
+        curated_mappings.get_etl_mappings()

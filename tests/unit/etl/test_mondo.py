@@ -6,7 +6,7 @@ from ga4gh.va_spec.base import Condition, DataSet
 
 from disease.database import AbstractDatabase
 from disease.etl import base
-from disease.etl.mappings import EtlMappings
+from disease.etl.curated_mappings import EtlMappings
 from disease.etl.mondo import Mondo
 from disease.schemas import SourceName, concept_id_to_coding
 

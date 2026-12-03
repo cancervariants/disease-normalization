@@ -13,7 +13,7 @@ from owlready2.rdflib_store import TripleLiteRDFlibGraph as RDFGraph
 from wags_tails import CustomData, DataSource, DoData, MondoData, NcitData, OncoTreeData
 
 from disease.database import AbstractDatabase
-from disease.etl.mappings import EtlMappings, get_etl_mappings
+from disease.etl.curated_mappings import EtlMappings, get_etl_mappings
 from disease.schemas import DISEASE_CONCEPT_TYPE, SourceName, coding_to_concept_id
 
 DATA_DISPATCH = {
