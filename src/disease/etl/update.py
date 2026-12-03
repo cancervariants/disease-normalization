@@ -1,14 +1,13 @@
 """Provide functions to perform Disease Normalizer updates."""
 
 import logging
+from collections.abc import Collection
 from timeit import default_timer as timer
 
 import click
 
 from disease.database.database import (
     AbstractDatabase,
-    DatabaseReadException,
-    DatabaseWriteException,
 )
 from disease.schemas import SourceName
 
@@ -127,13 +126,7 @@ def update_source(
     :param silent: if True, suppress console output
     :return: IDs for records created from source
     """
-    delete_time = delete_source(source, db, silent)
-    load_time, processed_ids = load_source(source, db, use_existing, silent)
-    _emit_info_msg(
-        f"Total time for {source.value}: {(delete_time + load_time):.5f} seconds.",
-        silent,
-    )
-    return processed_ids
+    return update_sources(db, [source], use_existing, silent)
 
 
 def update_all_sources(
@@ -146,67 +139,22 @@ def update_all_sources(
     :param silent: if True, suppress console output
     :return: IDs processed from all sources
     """
-    processed_ids: list[str] = []
-    for source in SourceName:
-        source_ids = update_source(source, db, use_existing, silent)
-        processed_ids += list(source_ids)
-    return set(processed_ids)
+    return update_sources(db, SourceName, use_existing, silent)
 
 
-def delete_normalized(database: AbstractDatabase, silent: bool = True) -> None:
-    """Delete normalized concepts.
-
-    :param database: DB instance
-    :param silent: if True, suppress console output
-    """
-    _emit_info_msg("\nDeleting normalized records...", silent)
-    start_delete = timer()
-    try:
-        database.delete_normalized_concepts()
-    except (DatabaseReadException, DatabaseWriteException):
-        msg = "Encountered exception during normalized data deletion"
-        _logger.exception(msg)
-        click.echo(msg)
-        raise
-    end_delete = timer()
-    delete_time = end_delete - start_delete
-    _emit_info_msg(f"Deleted normalized records in {delete_time:.5f} seconds.", silent)
-
-
-def update_normalized(
-    db: AbstractDatabase, processed_ids: set[str] | None, silent: bool = True
-) -> None:
-    """Delete existing and update merged normalized records.
-
-    :param db: database instance
-    :param processed_ids: IDs to form normalized records from. Provide if available to
-        cut down on some potentially slow database calls. If unavailable, this method
-        will fetch all known IDs directly.
-    :param silent: if True, suppress console output
-    """
-    start = timer()
-    delete_normalized(db, silent)
-    if not processed_ids:
-        processed_ids = db.get_all_concept_ids()
-
-    try:
-        from disease.etl.merge import Merge  # noqa: PLC0415
-    except ModuleNotFoundError as e:
-        msg = f"Encountered ModuleNotFoundError attempting to import {e.name}. {_etl_dependency_help}"
-        if not silent:
-            click.echo(msg)
-        _logger.exception(msg)
-        click.get_current_context().exit()
-
-    merge = Merge(database=db)
-    if not silent:
-        click.echo("Constructing normalized records...")
-    merge.create_merged_concepts(processed_ids)
-    end = timer()
-    _emit_info_msg(
-        f"Merged concept generation completed in {(end - start):.5f} seconds",
-        silent,
-    )
+def update_sources(
+    db: AbstractDatabase,
+    sources: Collection[SourceName],
+    use_existing: bool,
+    silent: bool = True,
+) -> set[str]:
+    """Stage and publish the selected releases together."""
+    processed_ids = set()
+    with db.source_update(sources):
+        for source in sources:
+            _, ids = load_source(source, db, use_existing, silent)
+            processed_ids.update(ids)
+    return processed_ids
 
 
 def update_all_and_normalize(
@@ -225,5 +173,4 @@ def update_all_and_normalize(
     :param use_existing: if True, use latest local copy of data
     :param silent: if True, suppress console output
     """
-    processed_ids = update_all_sources(db, use_existing, silent)
-    update_normalized(db, processed_ids, silent)
+    update_all_sources(db, use_existing, silent)

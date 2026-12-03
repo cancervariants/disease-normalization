@@ -5,11 +5,13 @@ import logging
 import os
 from collections.abc import Generator
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args, get_origin
 
 import pytest
+from deepdiff import DeepDiff
 from ga4gh.core.models import ConceptMapping
 from ga4gh.va_spec.base import Condition, DataSet
+from pydantic import BaseModel
 
 from disease.config import get_config
 from disease.database.database import AWS_ENV_VAR_NAME, AbstractDatabase, create_db
@@ -24,6 +26,44 @@ from disease.schemas import (
 )
 
 _logger = logging.getLogger(__name__)
+
+
+def _normalize_optional_lists(value):
+    if isinstance(value, BaseModel):
+        updates = {}
+        for name, field in type(value).model_fields.items():
+            member = getattr(value, name)
+            types = get_args(field.annotation)
+            if (
+                isinstance(member, list)
+                and not member
+                and type(None) in types
+                and any(get_origin(option) is list for option in types)
+            ):
+                updates[name] = None
+            else:
+                updates[name] = _normalize_optional_lists(member)
+        return value.model_copy(update=updates)
+    if isinstance(value, list):
+        return [_normalize_optional_lists(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalize_optional_lists(item) for key, item in value.items()}
+    return value
+
+
+@pytest.fixture(scope="session")
+def model_diff():
+    """Compare models while treating empty and null optional lists as equivalent."""
+
+    def compare(expected, actual, *, report_repetition=False):
+        return DeepDiff(
+            _normalize_optional_lists(expected),
+            _normalize_optional_lists(actual),
+            ignore_order=True,
+            report_repetition=report_repetition,
+        )
+
+    return compare
 
 
 def pytest_addoption(parser):
@@ -231,15 +271,15 @@ def mock_db_class():
 
 
 @pytest.fixture
-def diseases(test_data_dir: Path) -> dict[str, Condition]:
-    with (test_data_dir / "diseases.json").open() as f:
+def source_diseases(test_data_dir: Path) -> dict[str, Condition]:
+    with (test_data_dir / "source_diseases.json").open() as f:
         data = json.load(f)
     return {k: Condition(**v) for k, v in data.items()}
 
 
 @pytest.fixture
-def merged_diseases(test_data_dir: Path) -> dict[str, Condition]:
-    with (test_data_dir / "merged_diseases.json").open() as f:
+def expected_normalized_diseases(test_data_dir: Path) -> dict[str, Condition]:
+    with (test_data_dir / "expected_normalized_diseases.json").open() as f:
         data = json.load(f)
     return {k: Condition(**v) for k, v in data.items()}
 

@@ -43,4 +43,3 @@ ETL Modules
    disease.etl.ncit
    disease.etl.omim
    disease.etl.oncotree
-   disease.etl.merge

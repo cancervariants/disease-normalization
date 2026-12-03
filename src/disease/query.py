@@ -4,25 +4,18 @@ import datetime as dt
 import logging
 import re
 
-from botocore.exceptions import ClientError
-from ga4gh.va_spec.base import Condition
-
 from disease import __version__
+from disease.aggregation import aggregate_conditions
 from disease.database.database import AbstractDatabase
 from disease.schemas import (
-    DISEASE_CONCEPT_TYPE,
-    NAMESPACE_LOOKUP,
     PREFIX_LOOKUP,
     SOURCES_LOWER_LOOKUP,
-    Disease,
     MatchType,
     NormalizationService,
-    RecordType,
-    RefType,
     SearchService,
     ServiceMeta,
     SourceName,
-    disease_to_mapcon,
+    mapcon_to_disease,
 )
 
 _logger = logging.getLogger(__name__)
@@ -68,65 +61,6 @@ class QueryHandler:
             )
         return warnings
 
-    def _add_record(
-        self, response: dict[str, dict], item: dict, match_type: str
-    ) -> tuple[dict, str]:
-        """Add individual record to response object
-
-        :param Dict[str, Dict] response: in-progress response object to return
-            to client
-        :param Dict item: Item retrieved from DynamoDB
-        :param str match_type: type of query match
-        :return: Tuple containing updated response object, and string
-            containing name of the source of the match
-        """
-        disease = Disease(**item)
-        src_name = item["src_name"]
-
-        matches = response["source_matches"]
-        if src_name not in matches:
-            pass
-        elif matches[src_name] is None:
-            matches[src_name] = {
-                "match_type": MatchType[match_type.upper()],
-                "records": [disease],
-                "source_meta_": self.db.get_source_metadata(src_name),
-            }
-        elif matches[src_name]["match_type"] == MatchType[match_type.upper()]:
-            matches[src_name]["records"].append(disease)
-
-        return response, src_name
-
-    def _fetch_records(
-        self, response: dict[str, dict], concept_ids: set[str], match_type: str
-    ) -> tuple[dict, set]:
-        """Return matched Disease records as a structured response for a given
-        collection of concept IDs.
-
-        :param Dict[str, Dict] response: in-progress response object to return
-            to client.
-        :param List[str] concept_ids: List of concept IDs to build from.
-            Should be all lower-case.
-        :param str match_type: record should be assigned this type of match.
-        :return: response Dict with records filled in via provided concept
-            IDs, and Set of source names of matched records
-        """
-        matched_sources = set()
-
-        try:
-            for concept_id in concept_ids:
-                match = self.db.get_record_by_id(
-                    concept_id.lower(), case_sensitive=False
-                )
-                if match is None:
-                    _logger.error("Reference to %s failed.", concept_id)
-                else:
-                    (response, src) = self._add_record(response, match, match_type)
-                    matched_sources.add(src)
-        except ClientError as e:
-            _logger.exception(e.response["Error"]["Message"])
-        return response, matched_sources
-
     def _fill_no_matches(self, resp: dict[str, dict]) -> dict:
         """Fill all empty source_matches slots with NO_MATCH results.
 
@@ -142,55 +76,6 @@ class QueryHandler:
                     "source_meta_": self.db.get_source_metadata(src_name),
                 }
         return resp
-
-    def _check_concept_id(
-        self, query: str, resp: dict, sources: set[str]
-    ) -> tuple[dict, set]:
-        """Check query for concept ID match. Should only find 0 or 1 matches.
-
-        :param str query: search string
-        :param Dict resp: in-progress response object to return to client
-        :param Set[str] sources: remaining unmatched sources
-        :return: Tuple with updated resp object and updated set of unmatched
-            sources
-        """
-        concept_id_items = []
-        if [p for p in PREFIX_LOOKUP if query.startswith(p)]:
-            record = self.db.get_record_by_id(query, False)
-            if record:
-                concept_id_items.append(record)
-        for prefix in [p for p in NAMESPACE_LOOKUP if query.startswith(p)]:
-            concept_id = f"{NAMESPACE_LOOKUP[prefix]}:{query}"
-            id_lookup = self.db.get_record_by_id(concept_id, False)
-            if id_lookup:
-                concept_id_items.append(id_lookup)
-        for item in concept_id_items:
-            (resp, src_name) = self._add_record(resp, item, MatchType.CONCEPT_ID.name)
-            sources = sources - {src_name}
-        return resp, sources
-
-    def _check_match_type(
-        self, query: str, resp: dict, sources: set[str], match_type: RefType
-    ) -> tuple[dict, set]:
-        """Check query for selected match type.
-
-        :param str query: search string
-        :param Dict resp: in-progress response object to return to client
-        :param Set[str] sources: remaining unmatched sources
-        :param RefType match_type: Match type to check for. Should be one of
-            {'label', 'alias', 'xref', 'associated_with'}
-        :return: Tuple with updated resp object and updated set of unmatched
-                 sources
-        """
-        matching_ids = self.db.get_refs_by_type(
-            query, match_type, include_supplemental=False
-        )
-        if matching_ids:
-            (resp, matched_srcs) = self._fetch_records(
-                resp, set(matching_ids), match_type
-            )
-            sources = sources - matched_srcs
-        return resp, sources
 
     def _get_search_response(self, query: str, sources: set[str]) -> dict:
         """Return response as dict where key is source name and value is a list of
@@ -209,19 +94,19 @@ class QueryHandler:
             return self._fill_no_matches(response)
         query = query.lower()
 
-        # check if concept ID match
-        (response, sources) = self._check_concept_id(query, response, sources)
-        if len(sources) == 0:
-            return response
-
-        for match_type in RefType:
-            (response, sources) = self._check_match_type(
-                query, response, sources, match_type
-            )
-            if len(sources) == 0:
-                return response
-
-        # remaining sources get no match
+        matches = self.db.get_source_records(
+            query,
+            sources=[SourceName(src) for src in sources],
+            include_supplemental_mappings=False,
+            apply_mapping_negations=False,
+        )
+        for src, groups in matches.items():
+            best = max(groups)
+            response["source_matches"][src] = {
+                "match_type": best,
+                "records": [mapcon_to_disease(record) for record in groups[best]],
+                "source_meta_": self.db.get_source_metadata(src),
+            }
         return self._fill_no_matches(response)
 
     def search(self, query_str: str, incl: str = "", excl: str = "") -> SearchService:
@@ -323,76 +208,6 @@ class QueryHandler:
         response["source_meta_"] = sources_meta
         return response
 
-    def _add_disease(
-        self, response: dict, record: dict, match_type: MatchType
-    ) -> NormalizationService:
-        """Format received DB record as core Disease object and update response object.
-
-        :param response: in-progress response object
-        :param record: record as stored in DB
-        :param match_type: type of match achieved
-        :return: completed normalized response object ready to return to user
-        """
-        concept_id = record["concept_id"]
-        merged = record.get("item_type") == RecordType.MERGER
-        disease_concept = self.db.get_record_by_id(
-            f"normalize.disease.{concept_id}" if merged else concept_id,
-            case_sensitive=False,
-            merge=merged,
-            include_supplemental_mappings=True,
-            apply_mapping_negations=True,
-            as_condition=True,
-        )
-        if not isinstance(disease_concept, Condition):
-            disease_concept = disease_to_mapcon(Disease(**record))
-        disease_concept.id = f"normalize.disease.{concept_id}"
-        disease_concept.conceptType = DISEASE_CONCEPT_TYPE
-        response["match_type"] = match_type
-        response["disease"] = disease_concept
-        response = self._add_merged_meta(response)
-        return NormalizationService(**response)
-
-    def _record_order(self, record: dict) -> tuple[int, str]:
-        """Construct priority order for matching. Only called by sort().
-
-        :param Dict record: individual record item in iterable to sort
-        :return: tuple with rank value and concept ID
-        """
-        src = record["src_name"]
-        if src == SourceName.NCIT.value:
-            source_rank = 1
-        elif src == SourceName.MONDO.value:
-            source_rank = 2
-        elif src == SourceName.ONCOTREE.value:
-            source_rank = 3
-        elif src == SourceName.OMIM.value:
-            source_rank = 4
-        elif src == SourceName.DO.value:
-            source_rank = 5
-        else:
-            _logger.warning("query.record_order: Invalid source name for %s", record)
-            source_rank = 4
-        return source_rank, record["concept_id"]
-
-    def _handle_failed_merge_ref(
-        self, record: dict, response: dict, query: str
-    ) -> NormalizationService:
-        """Log + fill out response for a failed merge reference lookup.
-
-        :param Dict record: record containing failed merge_ref
-        :param Dict response: in-progress response object
-        :param str query: original query value
-        :return: Normalized response with no match
-        """
-        _logger.error(
-            "Merge ref lookup failed for ref %s in record %s from query %s",
-            record["merge_ref"],
-            record["concept_id"],
-            query,
-        )
-        response["match_type"] = MatchType.NO_MATCH
-        return NormalizationService(**response)
-
     def normalize(self, query: str) -> NormalizationService:
         """Return normalized concept for query.
 
@@ -422,67 +237,9 @@ class QueryHandler:
             return NormalizationService(**response)
         query_str = query.lower().strip()
 
-        # check merged concept ID match
-        record = self.db.get_record_by_id(query_str, case_sensitive=False, merge=True)
-        if record:
-            return self._add_disease(response, record, MatchType.CONCEPT_ID)
-
-        non_merged_matches = []
-
-        # check for concept ID match against record that has a ref to a merged record
-        record = self.db.get_record_by_id(
-            query_str,
-            case_sensitive=False,
-            include_supplemental_mappings=True,
-            apply_mapping_negations=True,
-        )
-        if record:
-            if merge_ref := record.get("merge_ref"):
-                merge = self.db.get_record_by_id(
-                    merge_ref, case_sensitive=False, merge=True
-                )
-                if merge is None:
-                    return self._handle_failed_merge_ref(record, response, query_str)
-                return self._add_disease(response, merge, MatchType.CONCEPT_ID)
-            non_merged_matches.append((record, MatchType.CONCEPT_ID))
-
-        # check other match types
-        for match_type in RefType:
-            # get matches list for match tier
-            matching_refs = self.db.get_refs_by_type(
-                query_str, match_type, include_supplemental=True
-            )
-            matching_records = [
-                self.db.get_record_by_id(
-                    ref,
-                    case_sensitive=False,
-                    include_supplemental_mappings=True,
-                    apply_mapping_negations=True,
-                )
-                for ref in matching_refs
-            ]
-            matching_records = sorted(
-                (record for record in matching_records if record is not None),
-                key=self._record_order,
-            )
-
-            # attempt merge ref resolution until successful
-            for match in matching_records:
-                if merge_ref := match.get("merge_ref"):
-                    merge = self.db.get_record_by_id(
-                        merge_ref, case_sensitive=False, merge=True
-                    )
-                    if merge is None:
-                        return self._handle_failed_merge_ref(match, response, query_str)
-                    return self._add_disease(
-                        response, merge, MatchType[match_type.upper()]
-                    )
-                non_merged_matches.append((match, MatchType[match_type.upper()]))
-
-        # if no successful match, try best available non-merged match
-        if non_merged_matches:
-            return self._add_disease(
-                response, non_merged_matches[0][0], non_merged_matches[0][1]
-            )
-
+        match_type, members = self.db.get_normalization_members(query_str)
+        if members:
+            response["match_type"] = match_type
+            response["disease"] = aggregate_conditions(members)
+            response = self._add_merged_meta(response)
         return NormalizationService(**response)
