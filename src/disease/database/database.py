@@ -16,7 +16,6 @@ import click
 from ga4gh.core.models import ConceptMapping
 from ga4gh.va_spec.base import Condition, DataSet
 
-from disease.config import get_config
 from disease.schemas import (
     MatchType,
     RecordType,
@@ -50,10 +49,6 @@ class AbstractDatabase(abc.ABC):
     @abc.abstractmethod
     def __init__(self, db_url: str | None = None, **db_args) -> None:
         """Initialize database instance.
-
-        Generally, implementing classes should be able to construct a connection by
-        something like a libpq URL. Any additional arguments or DB-specific parameters
-        can be passed as keywords.
 
         :param db_url: address/connection description for database
         :param db_args: any DB implementation-specific parameters
@@ -304,32 +299,14 @@ def confirm_aws_db_use(env_name: str) -> None:
 def create_db(
     db_url: str | None = None, aws_instance: bool = False
 ) -> AbstractDatabase:
-    """Database factory method. Checks environment variables and provided parameters
-    and creates a DB instance.
-
-    Generally prefers to return a DynamoDB instance, unless all DDB-relevant
-    environment variables are unset and a libpq-compliant URI is passed to
-    ``db_url``.
+    """Create a DynamoDB connection using the supplied URL or environment settings.
 
     :param db_url: address to database instance
-    :param aws_instance: use hosted DynamoDB instance, not local DB
+    :param aws_instance: use hosted DynamoDB instance
     :return: constructed Database instance
     """
-    aws_env_var_set = AWS_ENV_VAR_NAME in environ
-    if aws_env_var_set or aws_instance:
-        from disease.database.dynamodb import DynamoDbDatabase  # noqa: PLC0415
+    from disease.database.dynamodb import DynamoDbDatabase  # noqa: PLC0415
 
-        db = DynamoDbDatabase()
-    else:
-        endpoint_url = db_url or get_config().db_url
-
-        # prefer DynamoDB unless connection explicitly reads like a libpq URI
-        if endpoint_url.startswith("postgres"):
-            from disease.database.postgresql import PostgresDatabase  # noqa: PLC0415
-
-            db = PostgresDatabase(endpoint_url)
-        else:
-            from disease.database.dynamodb import DynamoDbDatabase  # noqa: PLC0415
-
-            db = DynamoDbDatabase(endpoint_url)
-    return db
+    if AWS_ENV_VAR_NAME in environ or aws_instance:
+        return DynamoDbDatabase()
+    return DynamoDbDatabase(db_url)
