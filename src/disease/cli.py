@@ -77,11 +77,6 @@ def check_db(db_url: str, silent: bool) -> None:
 @cli.command()
 @click.argument("sources", nargs=-1)
 @click.option("--all", "all_", is_flag=True, help="Update records for all sources.")
-@click.option(
-    "--normalize",
-    is_flag=True,
-    help="Accepted for compatibility. Source updates include normalization.",
-)
 @click.option("--db_url", help=URL_DESCRIPTION)
 @click.option("--aws_instance", is_flag=True, help="Use cloud DynamodDB instance.")
 @click.option(
@@ -96,7 +91,6 @@ def update(
     aws_instance: bool,
     db_url: str,
     all_: bool,
-    normalize: bool,
     use_existing: bool,
     silent: bool,
 ) -> None:
@@ -104,16 +98,15 @@ def update(
 
     Valid SOURCES are "DO", "MONDO", "NCIt", "OMIM", and "OncoTree" (case is irrelevant).
 
-    SOURCES are optional, but if not provided, either --all or --normalize must be used.
+    Provide one or more SOURCES or use --all. Every source update includes normalization.
 
     For example, the following command will update DO and MONDO source records:
 
         $ disease-normalizer update DO MONDO
 
-    To completely reload all source records and construct normalized concepts, use the
-    --all and --normalize options:
+    To reload all source records, use --all:
 
-        $ disease-normalizer update --all --normalize
+        $ disease-normalizer update --all
 
     The Disease Normalizer will fetch the latest available data from all sources if local
     data is out-of-date. To suppress this and force usage of local files only, use the
@@ -126,15 +119,12 @@ def update(
     :param aws_instance: if true, use cloud instance
     :param db_url: URI pointing to database
     :param all_: if True, update all sources (ignore ``sources``)
-    :param normalize: if True, update normalized records
     :param use_existing: if True, use most recent local data instead of fetching latest version
     :param silent: if True, suppress console output
     """  # noqa: D301
     _initialize_app()
-    if len(sources) == 0 and (not all_) and (not normalize):
-        click.echo(
-            "Error: must provide SOURCES or at least one of --all, --normalize\n"
-        )
+    if not sources and not all_:
+        click.echo("Error: must provide SOURCES or --all\n")
         ctx = click.get_current_context()
         click.echo(ctx.get_help())
         ctx.exit(1)
@@ -153,7 +143,7 @@ def update(
         click.get_current_context().exit(1)
     if all_:
         update_all_sources(db, use_existing, silent=silent)
-    elif sources:
+    else:
         parsed_sources = set()
         failed_source_names = []
         for source in sources:
@@ -167,8 +157,6 @@ def update(
             click.get_current_context().exit(1)
 
         update_sources(db, parsed_sources, use_existing, silent)
-    elif normalize and not silent:
-        click.echo("Normalization is available after every source update.")
 
 
 @cli.command()
