@@ -16,7 +16,7 @@ from disease.utils import get_source_meta, get_term_mappings, initialize_logs
 _logger = logging.getLogger(__name__)
 
 
-URL_DESCRIPTION = 'URL endpoint for the application database. Can either be a URL to a local DynamoDB server (e.g. "http://localhost:8001") or a libpq-compliant PostgreSQL connection description (e.g. "postgresql://postgres:password@localhost:5432/disease_normalizer").'
+URL_DESCRIPTION = "DynamoDB endpoint URL (e.g. http://localhost:8001)."
 SILENT_MODE_DESCRIPTION = "Suppress output to console."
 
 
