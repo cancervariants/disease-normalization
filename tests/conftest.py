@@ -231,15 +231,15 @@ def mock_db_class():
 
 
 @pytest.fixture
-def diseases(test_data_dir: Path) -> dict[str, Condition]:
-    with (test_data_dir / "diseases.json").open() as f:
+def source_diseases(test_data_dir: Path) -> dict[str, Condition]:
+    with (test_data_dir / "source_diseases.json").open() as f:
         data = json.load(f)
     return {k: Condition(**v) for k, v in data.items()}
 
 
 @pytest.fixture
-def merged_diseases(test_data_dir: Path) -> dict[str, Condition]:
-    with (test_data_dir / "merged_diseases.json").open() as f:
+def expected_normalized_diseases(test_data_dir: Path) -> dict[str, Condition]:
+    with (test_data_dir / "expected_normalized_diseases.json").open() as f:
         data = json.load(f)
     return {k: Condition(**v) for k, v in data.items()}
 

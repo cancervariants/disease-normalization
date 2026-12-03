@@ -11,7 +11,7 @@ from disease.schemas import SourceName
 def test_omim_etl(
     mock_db_class: type[AbstractDatabase],
     test_data_dir: Path,
-    diseases: dict[str, Condition],
+    source_diseases: dict[str, Condition],
     sources: dict[str, DataSet],
 ):
     db = mock_db_class()
@@ -20,7 +20,7 @@ def test_omim_etl(
 
     added_records = db._added_records
     for id_key in ("MIM:309200", "MIM:613065", "MIM:247640"):
-        expected = diseases[id_key]
+        expected = source_diseases[id_key]
         assert (
             deepdiff.DeepDiff(
                 added_records[id_key],

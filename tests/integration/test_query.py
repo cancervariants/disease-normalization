@@ -73,12 +73,14 @@ def test_query_specify_query_handlers(query_handler: QueryHandler):
 
 
 def test_normalize_query(
-    query_handler: QueryHandler, merged_diseases: dict[str, Condition]
+    query_handler: QueryHandler, expected_normalized_diseases: dict[str, Condition]
 ):
     response = query_handler.normalize("Neuroblastoma")
     assert response.match_type == MatchType.LABEL
     assert response.warnings is None
-    compare_disease(response, merged_diseases["normalize.disease.ncit:C3270"])
+    compare_disease(
+        response, expected_normalized_diseases["normalize.disease.ncit:C3270"]
+    )
     assert len(response.source_meta_) == 4
     assert SourceName.NCIT in response.source_meta_
     assert SourceName.DO in response.source_meta_
@@ -88,25 +90,31 @@ def test_normalize_query(
     response = query_handler.normalize("MAFD2")
     assert response.match_type == MatchType.ALIAS
     assert response.warnings is None
-    compare_disease(response, merged_diseases["normalize.disease.mondo:0010648"])
+    compare_disease(
+        response, expected_normalized_diseases["normalize.disease.mondo:0010648"]
+    )
     assert len(response.source_meta_) == 2
     assert SourceName.MONDO in response.source_meta_
 
 
 def test_normalize_non_mondo(
-    query_handler: QueryHandler, merged_diseases: dict[str, Condition]
+    query_handler: QueryHandler, expected_normalized_diseases: dict[str, Condition]
 ):
     """Test that normalize endpoint returns records not in Mondo groups."""
     response = query_handler.normalize("Skin Myoepithelioma")
     assert response.match_type == MatchType.LABEL
     assert len(response.source_meta_) == 1
-    compare_disease(response, merged_diseases["normalize.disease.ncit:C167370"])
+    compare_disease(
+        response, expected_normalized_diseases["normalize.disease.ncit:C167370"]
+    )
     assert SourceName.NCIT in response.source_meta_
 
     response = query_handler.normalize("Cutaneous Myoepithelioma")
     assert response.match_type == MatchType.ALIAS
     assert len(response.source_meta_) == 1
-    compare_disease(response, merged_diseases["normalize.disease.ncit:C167370"])
+    compare_disease(
+        response, expected_normalized_diseases["normalize.disease.ncit:C167370"]
+    )
     assert SourceName.NCIT in response.source_meta_
 
     for concept_id in ("ncit:C167370", "NCIT:c167370"):
@@ -114,13 +122,17 @@ def test_normalize_non_mondo(
         assert response.match_type == MatchType.CONCEPT_ID
         assert response.warnings is None
         assert len(response.source_meta_) == 1
-        compare_disease(response, merged_diseases["normalize.disease.ncit:C167370"])
+        compare_disease(
+            response, expected_normalized_diseases["normalize.disease.ncit:C167370"]
+        )
         assert SourceName.NCIT in response.source_meta_
 
     response = query_handler.normalize("orphanet:635")
     assert response.match_type == MatchType.XREF
     assert len(response.source_meta_) == 4
-    compare_disease(response, merged_diseases["normalize.disease.ncit:C3270"])
+    compare_disease(
+        response, expected_normalized_diseases["normalize.disease.ncit:C3270"]
+    )
     assert SourceName.NCIT in response.source_meta_
     assert SourceName.DO in response.source_meta_
     assert SourceName.MONDO in response.source_meta_

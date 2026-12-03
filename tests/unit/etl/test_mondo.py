@@ -14,7 +14,7 @@ from disease.schemas import SourceName, concept_id_to_coding
 def test_mondo_etl(
     mock_db_class: type[AbstractDatabase],
     test_data_dir: Path,
-    diseases: dict[str, Condition],
+    source_diseases: dict[str, Condition],
     sources: dict[str, DataSet],
 ):
     db = mock_db_class()
@@ -29,7 +29,7 @@ def test_mondo_etl(
         "mondo:0004099",
         "mondo:0005233",
     ):
-        expected = diseases[id_key]
+        expected = source_diseases[id_key]
         assert (
             deepdiff.DeepDiff(
                 added_records[id_key],

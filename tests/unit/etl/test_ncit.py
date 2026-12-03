@@ -11,7 +11,7 @@ from disease.schemas import SourceName
 def test_ncit_etl(
     mock_db_class: type[AbstractDatabase],
     test_data_dir: Path,
-    diseases: dict[str, Condition],
+    source_diseases: dict[str, Condition],
     sources: dict[SourceName, DataSet],
 ):
     db = mock_db_class()
@@ -20,7 +20,7 @@ def test_ncit_etl(
 
     added_records = db._added_records
     for id_key in ("ncit:C3270", "ncit:C2926"):
-        expected = diseases[id_key]
+        expected = source_diseases[id_key]
         assert (
             deepdiff.DeepDiff(
                 added_records[id_key],

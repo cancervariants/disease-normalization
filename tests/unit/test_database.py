@@ -46,7 +46,7 @@ def db() -> Generator[AbstractDatabase]:
 def test_db_healthchecks(
     db: AbstractDatabase,
     sources: dict[SourceName, DataSet],
-    diseases: dict[str, Condition],
+    source_diseases: dict[str, Condition],
 ):
     # this should always pass here but just double-checking
     assert db.check_schema_initialized(), "schema appears un-initialized"
@@ -58,7 +58,7 @@ def test_db_healthchecks(
 
     for name in SourceName:
         db.add_source_metadata(name, sources[name])
-    for concept_id, disease in diseases.items():
+    for concept_id, disease in source_diseases.items():
         src_name = PREFIX_LOOKUP[concept_id.split(":", 1)[0].lower()]
         db.add_record(disease, SourceName(src_name))
     db.complete_write_transaction()
@@ -86,17 +86,17 @@ def test_crud_source_metadata(db: AbstractDatabase, sources: dict[SourceName, Da
 @pytest.mark.skipif(not IS_TEST_ENV, reason="not in test environment")
 def test_crud_source_records(
     db: AbstractDatabase,
-    diseases: dict[str, Condition],
+    source_diseases: dict[str, Condition],
     sources: dict[SourceName, DataSet],
 ):
     for name in SourceName:
         db.add_source_metadata(name, sources[name])
-    for concept_id, disease in diseases.items():
+    for concept_id, disease in source_diseases.items():
         src_name = PREFIX_LOOKUP[concept_id.split(":", 1)[0].lower()]
         db.add_record(disease, SourceName(src_name))
     db.complete_write_transaction()
 
-    for concept_id, disease in diseases.items():
+    for concept_id, disease in source_diseases.items():
         source = SourceName(PREFIX_LOOKUP[concept_id.split(":", 1)[0].lower()])
         for term in (concept_id, concept_id.lower(), concept_id.upper()):
             result = db.get_source_records(
@@ -110,22 +110,22 @@ def test_crud_source_records(
 @pytest.mark.skipif(not IS_TEST_ENV, reason="not in test environment")
 def test_get_all_concept_ids(
     db: AbstractDatabase,
-    diseases: dict[str, Condition],
+    source_diseases: dict[str, Condition],
     sources: dict[SourceName, DataSet],
 ):
     for name in SourceName:
         db.add_source_metadata(name, sources[name])
-    for concept_id, disease in diseases.items():
+    for concept_id, disease in source_diseases.items():
         src_name = PREFIX_LOOKUP[concept_id.split(":", 1)[0].lower()]
         db.add_record(disease, SourceName(src_name))
 
     # all sources
     result = db.get_all_concept_ids()
-    assert result == set(diseases)
+    assert result == set(source_diseases)
 
     # by source
     grouped = defaultdict(set)
-    for curie in diseases:
+    for curie in source_diseases:
         prefix = curie.split(":", 1)[0]
         grouped[prefix].add(curie)
     for src_prefix, concept_ids in grouped.items():
@@ -137,29 +137,29 @@ def test_get_all_concept_ids(
 @pytest.mark.skipif(not IS_TEST_ENV, reason="not in test environment")
 def test_get_all_records(
     db: AbstractDatabase,
-    diseases: dict[str, Condition],
+    source_diseases: dict[str, Condition],
     sources: dict[SourceName, DataSet],
 ):
     for name in SourceName:
         db.add_source_metadata(name, sources[name])
-    for concept_id, disease in diseases.items():
+    for concept_id, disease in source_diseases.items():
         src_name = PREFIX_LOOKUP[concept_id.split(":", 1)[0].lower()]
         db.add_record(disease, SourceName(src_name))
 
     result = list(db.get_all_records(RecordType.SOURCE))
-    assert len(result) == len(diseases)
-    assert {r["concept_id"] for r in result} == set(diseases)
+    assert len(result) == len(source_diseases)
+    assert {r["concept_id"] for r in result} == set(source_diseases)
 
 
 @pytest.mark.skipif(not IS_TEST_ENV, reason="not in test environment")
 def test_delete_source(
     db: AbstractDatabase,
-    diseases: dict[str, Condition],
+    source_diseases: dict[str, Condition],
     sources: dict[SourceName, DataSet],
 ):
     for name in SourceName:
         db.add_source_metadata(name, sources[name])
-    for concept_id, disease in diseases.items():
+    for concept_id, disease in source_diseases.items():
         src_name = PREFIX_LOOKUP[concept_id.split(":", 1)[0].lower()]
         db.add_record(disease, SourceName(src_name))
 
@@ -199,17 +199,17 @@ def test_delete_source(
 @pytest.mark.skipif(not IS_TEST_ENV, reason="requires a test database")
 def test_cross_source_membership(
     db: AbstractDatabase,
-    diseases: dict[str, Condition],
+    source_diseases: dict[str, Condition],
     sources: dict[SourceName, DataSet],
 ):
     """A curated edge can bridge two unchanged sources until its owner is deleted."""
-    left = diseases["mondo:0005072"].model_copy(update={"mappings": []})
-    right = diseases["ncit:C3270"].model_copy(update={"mappings": []})
+    left = source_diseases["mondo:0005072"].model_copy(update={"mappings": []})
+    right = source_diseases["ncit:C3270"].model_copy(update={"mappings": []})
     left_xref = ConceptMapping(coding=left.primaryCoding, relation=Relation.EXACT_MATCH)
     right_xref = ConceptMapping(
         coding=right.primaryCoding, relation=Relation.EXACT_MATCH
     )
-    bridge = diseases["DOID:769"].model_copy(
+    bridge = source_diseases["DOID:769"].model_copy(
         update={"mappings": [left_xref, right_xref]}
     )
     with db.source_update([SourceName.MONDO, SourceName.NCIT, SourceName.DO]):
@@ -292,14 +292,14 @@ def test_dynamodb_indexes_mapping_negation_by_predicate(independent_exact_match)
 
 @pytest.mark.skipif(not IS_TEST_ENV, reason="requires a test database")
 @pytest.mark.parametrize("independent_exact_match", [False, True])
-def test_mapping_negation_views(db, diseases, sources, independent_exact_match):
+def test_mapping_negation_views(db, source_diseases, sources, independent_exact_match):
     subject = "DOID:6032"
     target = "ncit:C4207"
     coding = concept_id_to_coding(target)
     exact = ConceptMapping(coding=coding, relation=Relation.EXACT_MATCH)
     broad = ConceptMapping(coding=coding, relation=Relation.BROAD_MATCH)
     supplemental = [broad, exact] if independent_exact_match else [broad]
-    disease = diseases[subject].model_copy(update={"mappings": [exact]})
+    disease = source_diseases[subject].model_copy(update={"mappings": [exact]})
     with db.source_update([SourceName.DO]):
         db.add_source_metadata(SourceName.DO, sources[SourceName.DO])
         db.add_record(
