@@ -110,6 +110,7 @@ def test_get_normalization_members(
     db: AbstractDatabase,
     source_diseases: dict[str, Condition],
     sources: dict[SourceName, DataSet],
+    model_diff,
 ):
     records = {
         SourceName.MONDO: source_diseases["mondo:0005072"],
@@ -123,9 +124,8 @@ def test_get_normalization_members(
     match_type, members = db.get_normalization_members(records[SourceName.MONDO].id)
 
     assert match_type == MatchType.CONCEPT_ID
-    assert sorted(members, key=lambda member: member.id) == sorted(
-        records.values(), key=lambda record: record.id
-    )
+    diff = model_diff(list(records.values()), members, report_repetition=True)
+    assert diff == {}, diff.pretty()
 
 
 @pytest.mark.skipif(not IS_TEST_ENV, reason="not in test environment")

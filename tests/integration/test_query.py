@@ -3,7 +3,6 @@
 from datetime import datetime
 
 import pytest
-from deepdiff import DeepDiff
 from ga4gh.va_spec.base import Condition
 
 from disease.database import AbstractDatabase
@@ -17,11 +16,15 @@ def query_handler(populated_db: AbstractDatabase) -> QueryHandler:
     return QueryHandler(populated_db)
 
 
-def compare_disease(actual, fixture):
+@pytest.fixture
+def compare_disease(model_diff):
     """Verify correctness of returned Disease core object against test fixture."""
-    actual = actual.disease
-    diff = DeepDiff(fixture, actual, ignore_order=True)
-    assert diff == {}, diff.pretty()
+
+    def compare(response, expected):
+        diff = model_diff(expected, response.disease)
+        assert diff == {}, diff.pretty()
+
+    return compare
 
 
 def test_query(query_handler: QueryHandler):
@@ -73,7 +76,9 @@ def test_query_specify_query_handlers(query_handler: QueryHandler):
 
 
 def test_normalize_query(
-    query_handler: QueryHandler, expected_normalized_diseases: dict[str, Condition]
+    query_handler: QueryHandler,
+    expected_normalized_diseases: dict[str, Condition],
+    compare_disease,
 ):
     response = query_handler.normalize("Neuroblastoma")
     assert response.match_type == MatchType.LABEL
@@ -98,7 +103,9 @@ def test_normalize_query(
 
 
 def test_normalize_non_mondo(
-    query_handler: QueryHandler, expected_normalized_diseases: dict[str, Condition]
+    query_handler: QueryHandler,
+    expected_normalized_diseases: dict[str, Condition],
+    compare_disease,
 ):
     """Test that normalize endpoint returns records not in Mondo groups."""
     response = query_handler.normalize("Skin Myoepithelioma")

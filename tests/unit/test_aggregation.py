@@ -1,7 +1,6 @@
 """Test how source conditions are combined into normalized conditions."""
 
 import pytest
-from deepdiff import DeepDiff
 from ga4gh.va_spec.base import Condition
 
 from disease.aggregation import aggregate_conditions
@@ -23,18 +22,16 @@ def groups_for_aggregation(
     primary_id, member_ids = request.param
     members = [source_diseases[member_id] for member_id in member_ids]
     expected = expected_normalized_diseases[f"normalize.disease.{primary_id}"]
-    # The JSON fixture omits extensions when there are none.
-    if expected.extensions is None:
-        expected = expected.model_copy(update={"extensions": []})
     return members, expected
 
 
 def test_group_aggregation(
     groups_for_aggregation: tuple[list[Condition], Condition],
+    model_diff,
 ):
     members, expected = groups_for_aggregation
 
     actual = aggregate_conditions(members)
 
-    diff = DeepDiff(expected, actual, ignore_order=True, report_repetition=True)
+    diff = model_diff(expected, actual, report_repetition=True)
     assert diff == {}, diff.pretty()
