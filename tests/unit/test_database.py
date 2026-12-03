@@ -14,7 +14,6 @@ from ga4gh.va_spec.base import Condition, DataSet
 from disease.config import get_config
 from disease.database import create_db
 from disease.database.database import AbstractDatabase
-from disease.database.dynamodb import DynamoDbDatabase
 from disease.schemas import (
     PREFIX_LOOKUP,
     MatchType,
@@ -24,7 +23,6 @@ from disease.schemas import (
     concept_id_to_coding,
 )
 
-IS_DDB = not get_config().db_url.lower().startswith("postgres")
 IS_TEST_ENV = get_config().test
 
 
@@ -105,6 +103,29 @@ def test_crud_source_records(
                 apply_mapping_negations=False,
             )
             assert result[source][MatchType.CONCEPT_ID] == [disease]
+
+
+@pytest.mark.skipif(not IS_TEST_ENV, reason="not in test environment")
+def test_get_normalization_members(
+    db: AbstractDatabase,
+    source_diseases: dict[str, Condition],
+    sources: dict[SourceName, DataSet],
+):
+    records = {
+        SourceName.MONDO: source_diseases["mondo:0005072"],
+        SourceName.NCIT: source_diseases["ncit:C3270"],
+    }
+    with db.source_update(list(records)):
+        for source, record in records.items():
+            db.add_source_metadata(source, sources[source])
+            db.add_record(record, source)
+
+    match_type, members = db.get_normalization_members(records[SourceName.MONDO].id)
+
+    assert match_type == MatchType.CONCEPT_ID
+    assert sorted(members, key=lambda member: member.id) == sorted(
+        records.values(), key=lambda record: record.id
+    )
 
 
 @pytest.mark.skipif(not IS_TEST_ENV, reason="not in test environment")
@@ -254,40 +275,6 @@ def test_cross_source_membership(
     assert db.get_normalization_members(left.id)[1] == [left]
     assert db.get_normalization_members(right.id)[1] == [right]
     assert db.get_normalization_members(bridge.id) == (MatchType.NO_MATCH, [])
-
-
-@pytest.mark.parametrize("independent_exact_match", [False, True])
-def test_dynamodb_indexes_mapping_negation_by_predicate(independent_exact_match):
-    subject = "DOID:6032"
-    target = "ncit:C4207"
-    coding = concept_id_to_coding(target)
-    exact = ConceptMapping(coding=coding, relation=Relation.EXACT_MATCH)
-    broad = ConceptMapping(coding=coding, relation=Relation.BROAD_MATCH)
-    disease = Condition(
-        id=subject,
-        primaryCoding=concept_id_to_coding(subject),
-        mappings=[exact, broad],
-    )
-    item = {
-        "concept_id": subject,
-        "data": disease.model_dump_json(),
-        "curated_mappings": [exact.model_dump_json()]
-        if independent_exact_match
-        else [],
-        "mapping_negations": [exact.model_dump_json()],
-    }
-
-    expected = [
-        (target.lower(), "xref", Relation.EXACT_MATCH.value, False, True),
-        (target.lower(), "associated_with", Relation.BROAD_MATCH.value, False, False),
-    ]
-    if independent_exact_match:
-        expected.append(
-            (target.lower(), "xref", Relation.EXACT_MATCH.value, True, False)
-        )
-    assert [
-        ref for ref in DynamoDbDatabase._references(item) if ref[0] == target.lower()
-    ] == expected
 
 
 @pytest.mark.skipif(not IS_TEST_ENV, reason="requires a test database")
