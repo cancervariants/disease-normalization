@@ -1,4 +1,16 @@
-"""Provide DynamoDB client."""
+"""Store Disease Normalizer data in DynamoDB as published generations.
+
+Each generation contains source records, metadata, term references, and
+normalization memberships under keys scoped to its generation ID. The
+``DATABASE`` / ``ACTIVE`` item points to the published generation. Each read
+operation resolves that pointer once and uses the same ID for its lookups.
+
+An update stages a new generation, copies forward records and metadata for
+sources that were not replaced, and builds references and memberships before
+publishing. The pointer changes only if it still matches the update's starting
+generation, or is still absent for the first publication. Publishing leaves the
+previous generation available to reads already in progress.
+"""
 
 import logging
 from collections import defaultdict
@@ -148,10 +160,10 @@ class DynamoDbDatabase(AbstractDatabase):
         )
 
     def initialize_db(self) -> None:
-        """Create the ADR-003 table, or validate an existing table before use."""
+        """Create the diseases table, or validate an existing table before use."""
         if self.disease_table in self.list_tables():
             if not self.check_schema_initialized():
-                msg = "Incompatible DynamoDB schema. Load a fresh ADR-003 table before switching DISEASE_DYNAMO_TABLE."
+                msg = "Incompatible DynamoDB schema."
                 raise DatabaseException(msg)
             return
         table = self.dynamodb.create_table(
@@ -176,6 +188,7 @@ class DynamoDbDatabase(AbstractDatabase):
         table.wait_until_exists()
 
     def _active_generation(self) -> str | None:
+        """Read the published generation ID consistently, or return None before publication."""
         item = self.diseases.get_item(
             Key={"pk": "DATABASE", "sk": "ACTIVE"}, ConsistentRead=True
         ).get("Item")
@@ -295,6 +308,7 @@ class DynamoDbDatabase(AbstractDatabase):
             self._reset_update()
 
     def _publish(self) -> None:
+        """Finish the staged generation and conditionally make it active."""
         generation = self._stage
         if self._base:
             for source in SourceName:
@@ -461,6 +475,7 @@ class DynamoDbDatabase(AbstractDatabase):
                     )
 
     def _read_generation(self) -> str | None:
+        """Publish pending standalone writes before resolving the generation for a read."""
         if self._stage and not self._managed:
             self.complete_write_transaction()
         return self._active_generation()

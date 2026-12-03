@@ -137,11 +137,15 @@ class PostgresDatabase(AbstractDatabase):
 
         :return: True if DB appears to be fully initialized, False otherwise
         """
-        row = self.conn.execute(
+        return all(self._schema_status())
+
+    def _schema_status(self) -> tuple[bool, bool]:
+        references, neighbors, xref_owner, *other_owners = self.conn.execute(
             "SELECT to_regclass('disease_references'), to_regclass('disease_neighbors'), "
-            "to_regclass('idx_dx_owner')"
+            "to_regclass('idx_dx_owner'), to_regclass('idx_dl_owner'), "
+            "to_regclass('idx_da_owner'), to_regclass('idx_d_as_owner')"
         ).fetchone()
-        return all(row)
+        return all((references, neighbors, xref_owner)), all(other_owners)
 
     def check_tables_populated(self) -> bool:
         """Check source metadata and source concepts in the published dataset."""
@@ -159,7 +163,13 @@ class PostgresDatabase(AbstractDatabase):
             self.conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('disease_normalizer_schema'))"
             )
-            if self.check_schema_initialized():
+            reference_schema_initialized, owner_indexes_initialized = (
+                self._schema_status()
+            )
+            if reference_schema_initialized and owner_indexes_initialized:
+                return
+            if reference_schema_initialized:
+                self.conn.execute((SCRIPTS_DIR / "add_indexes.sql").read_bytes())
                 return
             tables = self.list_tables()
             if "disease_concepts" in tables:
