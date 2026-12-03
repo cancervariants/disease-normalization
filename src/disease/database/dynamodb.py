@@ -1,8 +1,5 @@
 """Provide DynamoDB client."""
 
-import datetime as dt
-import gzip
-import json
 import logging
 from collections import defaultdict
 from collections.abc import Generator, Iterable
@@ -10,9 +7,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from hashlib import sha256
 from os import environ
-from pathlib import Path
 from time import sleep
-from timeit import default_timer as timer
 from uuid import uuid4
 
 import boto3
@@ -677,61 +672,3 @@ class DynamoDbDatabase(AbstractDatabase):
         self._reset_update()
         self.dynamodb.meta.client.close()
         self.dynamodb_client.close()
-
-    def export_db(self, output_directory: Path) -> None:
-        """Dump DB to specified location.
-
-        :param output_directory: path to directory to save DB dump in
-        :return: Nothing, but saves dump to gzip file named
-            `disease_norm_<date and time>.ndjson.gz`
-        :raise ValueError: if output directory isn't a directory or doesn't exist
-        """
-        if not output_directory.is_dir() or not output_directory.exists():
-            err_msg = (
-                f"Output location {output_directory} isn't a directory or doesn't exist"
-            )
-            raise ValueError(err_msg)
-
-        now = dt.datetime.now(tz=dt.UTC).strftime("%Y%m%d%H%M%S")
-        output_location = output_directory / f"disease_norm_{now}.ndjson.gz"
-
-        generation = self._read_generation()
-        last_key = None
-        _logger.info("Exporting DynamoDB...")
-        n_items = 0
-        start = timer()
-
-        with gzip.open(output_location, "wt", encoding="utf-8") as f:
-            if generation:
-                pointer = {
-                    "pk": {"S": "DATABASE"},
-                    "sk": {"S": "ACTIVE"},
-                    "generation": {"S": generation},
-                }
-                f.write(json.dumps({"Item": pointer}) + "\n")
-            while True:
-                kwargs = {
-                    "TableName": self.disease_table,
-                    "Limit": 1000,
-                    "ConsistentRead": True,
-                    "FilterExpression": "begins_with(pk, :prefix)",
-                    "ExpressionAttributeValues": {":prefix": {"S": f"{generation}#"}},
-                }
-                if last_key:
-                    kwargs["ExclusiveStartKey"] = last_key
-
-                resp = self.dynamodb_client.scan(**kwargs)
-
-                for item in resp.get("Items", []):
-                    f.write(json.dumps({"Item": item}) + "\n")
-                    n_items += 1
-
-                last_key = resp.get("LastEvaluatedKey")
-                if not last_key:
-                    break
-
-        end = timer()
-        _logger.debug(
-            "Exported %i items in %.2f seconds to %s", n_items, end - start, f.name
-        )
-        _logger.info("Export to DynamoDB successful.")

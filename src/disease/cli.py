@@ -2,7 +2,6 @@
 
 import json
 import logging
-import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -10,8 +9,7 @@ import click
 
 from disease import __version__
 from disease.config import get_config
-from disease.database.database import DatabaseException, create_db
-from disease.database.dynamodb import DynamoDbDatabase
+from disease.database.database import create_db
 from disease.schemas import RecordType, SourceName
 from disease.utils import get_source_meta, get_term_mappings, initialize_logs
 
@@ -74,93 +72,6 @@ def check_db(db_url: str, silent: bool) -> None:
     if not silent:
         click.echo(msg)
     _logger.info(msg)
-
-
-@cli.command()
-@click.option("--data_url", help="URL to data dump")
-@click.option("--db_url", help=URL_DESCRIPTION)
-@click.option("--silent", is_flag=True, default=False, help=SILENT_MODE_DESCRIPTION)
-def update_from_remote(data_url: str | None, db_url: str, silent: bool) -> None:
-    """Update data from remotely-hosted DB dump. By default, fetches from latest
-    available dump on VICC S3 bucket; specific URLs can be provided instead by
-    command line option or DISEASE_NORM_REMOTE_DB_URL environment variable.
-
-    \f
-    :param data_url: user-specified location to pull DB dump from
-    :param db_url: URL to normalizer database
-    :param silent: if true, suppress console output
-    """  # noqa: D301
-    _initialize_app()
-    if not click.confirm("Are you sure you want to overwrite existing data?"):
-        click.get_current_context().exit()
-    if not data_url:
-        data_url = os.environ.get("DISEASE_NORM_REMOTE_DB_URL")
-    db = create_db(db_url, False)
-    if isinstance(db, DynamoDbDatabase):
-        msg = "Remote dump loading is unavailable for DynamoDB."
-        raise click.ClickException(msg)
-    try:
-        db.load_from_remote(data_url)
-    except NotImplementedError:
-        if not silent:
-            click.echo(
-                f"Error: Fetching remote data dump not supported for {db.__class__.__name__}"
-            )
-        click.get_current_context().exit(1)
-    except DatabaseException as e:
-        if not silent:
-            click.echo(f"Encountered exception during update: {e!s}")
-        _logger.exception(
-            "Encountered exception. `data_url`=%s, `db_url`=%s", data_url, db_url
-        )
-        click.get_current_context().exit(1)
-    _logger.info("Successfully loaded data from remote snapshot.")
-
-
-@cli.command()
-@click.option(
-    "--output_directory",
-    "-o",
-    help="Output location to write to",
-    type=click.Path(exists=True, file_okay=False, dir_okay=True, path_type=Path),
-)
-@click.option("--db_url", help=URL_DESCRIPTION)
-@click.option("--silent", is_flag=True, default=False, help=SILENT_MODE_DESCRIPTION)
-def dump_database(output_directory: Path, db_url: str, silent: bool) -> None:
-    """Dump data from database into file.
-
-    DynamoDB export to existing `dynamodb_local_latest` directory:
-
-        $ disease-normalizer dump-database -o dynamodb_local_latest --db_url http://localhost:8001
-
-    \f
-    :param output_directory: path to existing directory
-    :param db_url: URL to normalizer database
-    :param silent: if True, suppress output to console
-    """  # noqa: D301
-    _initialize_app()
-    if not output_directory:
-        output_directory = Path()
-
-    db = create_db(db_url, False)
-    try:
-        db.export_db(output_directory)
-    except NotImplementedError:
-        msg = f"Error: Dumping data to file not supported for {db.__class__.__name__}"
-        if not silent:
-            click.echo(msg)
-        _logger.exception(msg)
-        click.get_current_context().exit(1)
-    except DatabaseException as e:
-        if not silent:
-            click.echo(f"Encountered exception during update: {e!s}")
-        _logger.exception(
-            "Encountered exception. `data_url`=%s, `db_url`=%s",
-            output_directory,
-            db_url,
-        )
-        click.get_current_context().exit(1)
-    _logger.info("Database dump successful.")
 
 
 @cli.command()

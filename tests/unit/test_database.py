@@ -14,7 +14,15 @@ from ga4gh.va_spec.base import Condition, DataSet
 from disease.config import get_config
 from disease.database import create_db
 from disease.database.database import AbstractDatabase
-from disease.schemas import PREFIX_LOOKUP, MatchType, RecordType, RefType, SourceName
+from disease.database.dynamodb import DynamoDbDatabase
+from disease.schemas import (
+    PREFIX_LOOKUP,
+    MatchType,
+    RecordType,
+    RefType,
+    SourceName,
+    concept_id_to_coding,
+)
 
 IS_DDB = not get_config().db_url.lower().startswith("postgres")
 IS_TEST_ENV = get_config().test
@@ -246,3 +254,70 @@ def test_cross_source_membership(
     assert db.get_normalization_members(left.id)[1] == [left]
     assert db.get_normalization_members(right.id)[1] == [right]
     assert db.get_normalization_members(bridge.id) == (MatchType.NO_MATCH, [])
+
+
+@pytest.mark.parametrize("independent_exact_match", [False, True])
+def test_dynamodb_indexes_mapping_negation_by_predicate(independent_exact_match):
+    subject = "DOID:6032"
+    target = "ncit:C4207"
+    coding = concept_id_to_coding(target)
+    exact = ConceptMapping(coding=coding, relation=Relation.EXACT_MATCH)
+    broad = ConceptMapping(coding=coding, relation=Relation.BROAD_MATCH)
+    disease = Condition(
+        id=subject,
+        primaryCoding=concept_id_to_coding(subject),
+        mappings=[exact, broad],
+    )
+    item = {
+        "concept_id": subject,
+        "data": disease.model_dump_json(),
+        "curated_mappings": [exact.model_dump_json()]
+        if independent_exact_match
+        else [],
+        "mapping_negations": [exact.model_dump_json()],
+    }
+
+    expected = [
+        (target.lower(), "xref", Relation.EXACT_MATCH.value, False, True),
+        (target.lower(), "associated_with", Relation.BROAD_MATCH.value, False, False),
+    ]
+    if independent_exact_match:
+        expected.append(
+            (target.lower(), "xref", Relation.EXACT_MATCH.value, True, False)
+        )
+    assert [
+        ref for ref in DynamoDbDatabase._references(item) if ref[0] == target.lower()
+    ] == expected
+
+
+@pytest.mark.skipif(not IS_TEST_ENV, reason="requires a test database")
+@pytest.mark.parametrize("independent_exact_match", [False, True])
+def test_mapping_negation_views(db, diseases, sources, independent_exact_match):
+    subject = "DOID:6032"
+    target = "ncit:C4207"
+    coding = concept_id_to_coding(target)
+    exact = ConceptMapping(coding=coding, relation=Relation.EXACT_MATCH)
+    broad = ConceptMapping(coding=coding, relation=Relation.BROAD_MATCH)
+    supplemental = [broad, exact] if independent_exact_match else [broad]
+    disease = diseases[subject].model_copy(update={"mappings": [exact]})
+    with db.source_update([SourceName.DO]):
+        db.add_source_metadata(SourceName.DO, sources[SourceName.DO])
+        db.add_record(
+            disease,
+            SourceName.DO,
+            supplemental_mappings=supplemental,
+            mapping_negations=[exact],
+        )
+
+    assert db.get_source_records(
+        target,
+        ref_type=RefType.XREFS,
+        include_supplemental_mappings=False,
+        apply_mapping_negations=False,
+    ) == {SourceName.DO: {MatchType.XREF: [disease]}}
+    augmented = db.get_source_records(target, ref_type=RefType.XREFS)
+    assert bool(augmented) is independent_exact_match
+    corrected = db.get_source_records(subject)[SourceName.DO][MatchType.CONCEPT_ID][0]
+    assert corrected.mappings == supplemental
+    (bulk_record,) = db.get_all_records(RecordType.SOURCE, apply_mapping_negations=True)
+    assert target not in (bulk_record.get("xrefs") or [])

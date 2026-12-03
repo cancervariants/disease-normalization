@@ -19,6 +19,7 @@ from ga4gh.va_spec.base import Condition, DataSet
 from disease.config import get_config
 from disease.schemas import (
     MatchType,
+    RecordType,
     RefType,
     ServiceEnvironment,
     SourceMeta,
@@ -235,29 +236,18 @@ class AbstractDatabase(abc.ABC):
     @abc.abstractmethod
     def get_all_records(
         self,
+        record_type: RecordType = RecordType.SOURCE,
         *,
         include_supplemental_mappings: bool = False,
         apply_mapping_negations: bool = False,
     ) -> Generator[dict, None, None]:
-        """Retrieve all source or normalized records.
+        """Retrieve source records or aggregate published groups.
 
-        For example,
-
-        .. code-block:: pycon
-
-           >>> from disease.database import create_db
-           >>> from disease.schemas import RecordType
-           >>> db = create_db()
-           >>> for record in db.get_all_records(RecordType.MERGER):
-           >>>     pass  # do something
-
-        :param include_supplemental_mappings: include separately stored supplemental mappings
-            for source records only. Stored merged records remain unchanged.
-            The legacy dict conversion does not preserve mapping provenance or
-            relation detail. Defaults to False.
-        :param apply_mapping_negations: filter rejected source assertions. This flag
-            and include_supplemental_mappings are temporary until the GKM-only
-            retrieval API moves augmented record construction to a shared resolver.
+        :param record_type: select source records or normalized groups.
+        :param include_supplemental_mappings: include supplemental assertions in
+            source records.
+        :param apply_mapping_negations: exclude rejected assertions from source
+            records. Normalized groups always use the augmented mapping view.
         :return: Generator that lazily provides records as they are retrieved
         """
 
