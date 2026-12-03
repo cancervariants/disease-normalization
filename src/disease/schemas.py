@@ -29,7 +29,12 @@ class MappingJustification(StrEnum):
 
 
 class SssomMapping(BaseModel):
-    """Represent a curated SSSOM row with explicit per-mapping provenance."""
+    """Represent a curated SSSOM row with explicit per-mapping provenance.
+
+    We are intentionally pretty permissive about what fields are required; in practice,
+    though, different contexts might want to apply more restrictive validation (eg for
+    manually-curated local mappings, we want to require an author ID).
+    """
 
     subject_id: str
     subject_label: str | None = None

@@ -22,7 +22,8 @@ def load_mappings(path: Traversable) -> defaultdict[str, list[SssomMapping]]:
     columns. Source version columns are required, but their cells may be empty.
 
     :param path: mapping file to read
-    :raise ValueError: if a row has an incorrect number of columns
+    :raise ValueError: if required columns are missing, a row has an incorrect
+        number of columns, or its author_id is blank
     :raise pydantic.ValidationError: if a row fails model validation
     """
     mappings = defaultdict(list)
@@ -44,6 +45,9 @@ def load_mappings(path: Traversable) -> defaultdict[str, list[SssomMapping]]:
         for row in reader:
             if None in row or any(value is None for value in row.values()):
                 msg = f"Incorrect number of SSSOM columns in {path}: {row}"
+                raise ValueError(msg)
+            if not row["author_id"].strip():
+                msg = f"Missing author_id for {row['subject_id']} in {path}"
                 raise ValueError(msg)
             mapping = SssomMapping(
                 **{field: value or None for field, value in row.items()}

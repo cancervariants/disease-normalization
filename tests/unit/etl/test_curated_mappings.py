@@ -63,20 +63,13 @@ def test_load_and_convert(tmp_path, comment, version):
     }
 
 
-def test_load_and_convert_blank_author(tmp_path):
-    path = write_tsv(tmp_path / "mappings.tsv", row(author=""))
-    (loaded,) = curated_mappings.load_mappings(path)["DOID:6032"]
-
-    assert loaded.author_id is None
-    assert {e.name: e.value for e in loaded.to_concept_mapping().extensions} == {
-        "mapping_justification": "semapv:ManualMappingCuration",
-    }
-
-
 @pytest.mark.parametrize(
     ("content", "message"),
     [
         ("subject_id\n", "Missing required SSSOM columns"),
+        (HEADER.replace("author_id\t", ""), "Missing required SSSOM columns"),
+        (HEADER + row(author=""), "Missing author_id"),
+        (HEADER + row(author="   "), "Missing author_id"),
         (
             HEADER.replace("object_source_version\t", ""),
             "Missing required SSSOM columns",
