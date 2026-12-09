@@ -4,6 +4,8 @@ import datetime as dt
 import logging
 import re
 
+from ga4gh.va_spec.base import Condition
+
 from disease import __version__
 from disease.aggregation import aggregate_conditions
 from disease.database.database import AbstractDatabase
@@ -14,6 +16,7 @@ from disease.schemas import (
     NormalizationService,
     SearchService,
     ServiceMeta,
+    SourceMeta,
     SourceName,
     mapcon_to_disease,
 )
@@ -177,36 +180,26 @@ class QueryHandler:
         ).model_dump()
         return SearchService(**response)
 
-    def _add_merged_meta(self, response: dict) -> dict:
-        """Add source metadata to response object.
+    def _get_normalized_source_meta(
+        self, disease: Condition
+    ) -> dict[SourceName, SourceMeta]:
+        """Get available metadata for sources referenced by the normalized condition."""
+        codings = [disease.primaryCoding, *(m.coding for m in disease.mappings or [])]
+        sources: dict[SourceName, None] = {}
+        for coding in codings:
+            if coding.id is None:
+                continue
+            namespace = re.split(r"[:_]", coding.id, maxsplit=1)[0].lower()
+            source = PREFIX_LOOKUP.get(namespace)
+            if source is not None:
+                sources[SourceName(source)] = None
 
-        :param Dict response: in-progress response object
-        :return: completed response object.
-        """
-
-        def _get_src_prefix(identifier: str) -> str | None:
-            """Get source name prefix for an identifier
-
-            :param identifier: Identifier for a given system
-            :return: Source name prefix, if it's a source we ingest (in `PREFIX_LOOKUP`)
-            """
-            ns = re.split(r"[:_]", identifier, maxsplit=1)[0].lower()
-            return PREFIX_LOOKUP.get(ns)
-
-        sources_meta = {}
-        disease = response["disease"]
-
-        sources = [_get_src_prefix(disease.primaryCoding.id)]
-        for m in disease.mappings or []:
-            m_src = _get_src_prefix(m.coding.id)
-            if m_src:
-                sources.append(m_src)
-
-        for src in sources:
-            if src not in sources_meta:
-                sources_meta[src] = self.db.get_source_metadata(src)
-        response["source_meta_"] = sources_meta
-        return response
+        source_meta: dict[SourceName, SourceMeta] = {}
+        for source_name in sources:
+            metadata = self.db.get_source_metadata(source_name)
+            if metadata is not None:
+                source_meta[source_name] = metadata
+        return source_meta
 
     def normalize(self, query: str) -> NormalizationService:
         """Return normalized concept for query.
@@ -223,23 +216,28 @@ class QueryHandler:
         :param query: String to find normalized concept for
         :return: Normalized disease concept
         """
-        # prepare basic response
-        response = {
-            "match_type": MatchType.NO_MATCH,
-            "query": query,
-            "warnings": self._emit_warnings(query),
-            "service_meta_": ServiceMeta(
-                version=__version__,
-                response_datetime=dt.datetime.now(tz=dt.UTC),
-            ),
-        }
-        if query == "":
-            return NormalizationService(**response)
-        query_str = query.lower().strip()
+        warnings = self._emit_warnings(query)
+        service_meta = ServiceMeta(
+            version=__version__,
+            response_datetime=dt.datetime.now(tz=dt.UTC),
+        )
+        match_type = MatchType.NO_MATCH
+        disease: Condition | None = None
+        source_meta: dict[SourceName, SourceMeta] | None = None
+        if query:
+            member_match_type, members = self.db.get_normalization_members(
+                query.lower().strip()
+            )
+            if members:
+                match_type = member_match_type
+                disease = aggregate_conditions(members)
+                source_meta = self._get_normalized_source_meta(disease)
 
-        match_type, members = self.db.get_normalization_members(query_str)
-        if members:
-            response["match_type"] = match_type
-            response["disease"] = aggregate_conditions(members)
-            response = self._add_merged_meta(response)
-        return NormalizationService(**response)
+        return NormalizationService(
+            query=query,
+            warnings=warnings,
+            match_type=match_type,
+            disease=disease,
+            source_meta_=source_meta,
+            service_meta_=service_meta,
+        )
