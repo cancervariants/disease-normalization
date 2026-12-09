@@ -8,11 +8,12 @@ operation resolves that pointer once and uses the same ID for its lookups.
 An update stages a new generation, copies forward records and metadata for
 sources that were not replaced, and builds references and memberships before
 publishing. The pointer changes only if it still matches the update's starting
-generation, or is still absent for the first publication. Publication records
-the previous generation's retirement in the same transaction. Failed updates
-also record their staged generation for cleanup. Retired data stays available
-for an hour and can then be pruned by a later publication or an explicit call
-to ``prune_retired_generations()``.
+generation, or is still absent for the first publication. Retirement is
+recorded separately after the switch or after a failed update. A failure
+before the retirement marker is written can leave data that needs manual
+cleanup. Marked data stays available for an hour and can then be pruned by a
+later publication or an explicit call to ``prune_retired_generations()`` between
+updates.
 """
 
 import logging
@@ -240,7 +241,7 @@ class DynamoDbDatabase(AbstractDatabase):
             yield
             self._publish()
         except BaseException:
-            self._retire_abandoned_stage()
+            self._retire_after_failed_update()
             raise
         finally:
             self._managed = False
@@ -314,7 +315,7 @@ class DynamoDbDatabase(AbstractDatabase):
         try:
             self._publish()
         except BaseException:
-            self._retire_abandoned_stage()
+            self._retire_after_failed_update()
             raise
         finally:
             self._reset_update()
@@ -333,78 +334,46 @@ class DynamoDbDatabase(AbstractDatabase):
                         self._batch.put_item(Item=item)
         self._batch.__exit__(None, None, None)
         self._build_indexes(generation)
-        active = {"pk": {"S": "DATABASE"}, "sk": {"S": "ACTIVE"}}
         publication = {
-            "TableName": self.disease_table,
-            "Item": {**active, "generation": {"S": generation}},
+            "Item": {"pk": "DATABASE", "sk": "ACTIVE", "generation": generation},
             "ConditionExpression": "attribute_not_exists(pk)",
         }
         if self._base:
             publication.update(
                 ConditionExpression="#generation = :base",
                 ExpressionAttributeNames={"#generation": "generation"},
-                ExpressionAttributeValues={":base": {"S": self._base}},
+                ExpressionAttributeValues={":base": self._base},
             )
-        writes = [
-            {
-                "ConditionCheck": {
-                    "TableName": self.disease_table,
-                    "Key": self._retired_generation_key(generation),
-                    "ConditionExpression": "attribute_not_exists(pk)",
-                }
-            },
-            {"Put": publication},
-        ]
+        self.diseases.put_item(**publication)
         if self._base:
-            writes.append({"Put": self._retirement(self._base)})
-        self.dynamodb_client.transact_write_items(TransactItems=writes)
+            self._retire_generation(self._base)
         try:
             self.prune_retired_generations()
         except (BotoCoreError, ClientError):
             _logger.exception("Could not prune retired DynamoDB generations")
 
-    @staticmethod
-    def _retired_generation_key(generation: str) -> dict:
-        return {"pk": {"S": _RETIRED_GENERATIONS}, "sk": {"S": generation}}
-
-    def _retirement(self, generation: str) -> dict:
-        return {
-            "TableName": self.disease_table,
-            "Item": {
-                **self._retired_generation_key(generation),
-                "delete_after": {"N": str(int(time()) + _GENERATION_GRACE_SECONDS)},
-            },
-            "ConditionExpression": "attribute_not_exists(pk)",
-        }
-
-    def _retire_abandoned_stage(self) -> None:
-        """Record a failed stage for cleanup, even if publication's outcome is unknown."""
+    def _retire_generation(self, generation: str) -> None:
         try:
-            self.dynamodb_client.transact_write_items(
-                TransactItems=[
-                    {
-                        "ConditionCheck": {
-                            "TableName": self.disease_table,
-                            "Key": {"pk": {"S": "DATABASE"}, "sk": {"S": "ACTIVE"}},
-                            "ConditionExpression": (
-                                "attribute_not_exists(pk) OR #generation <> :stage"
-                            ),
-                            "ExpressionAttributeNames": {"#generation": "generation"},
-                            "ExpressionAttributeValues": {":stage": {"S": self._stage}},
-                        }
-                    },
-                    {"Put": self._retirement(self._stage)},
-                ]
+            self.diseases.put_item(
+                Item={
+                    "pk": _RETIRED_GENERATIONS,
+                    "sk": generation,
+                    "delete_after": int(time()) + _GENERATION_GRACE_SECONDS,
+                }
             )
-        except ClientError as exc:
-            # A committed publication or an existing retirement marker needs no work.
-            reasons = exc.response.get("CancellationReasons", [])
-            if not any(
-                reason.get("Code") == "ConditionalCheckFailed" for reason in reasons
-            ):
-                _logger.exception("Could not retire abandoned DynamoDB generation")
-        except BotoCoreError:
-            _logger.exception("Could not retire abandoned DynamoDB generation")
+        except (BotoCoreError, ClientError):
+            _logger.exception("Could not retire DynamoDB generation %s", generation)
+
+    def _retire_after_failed_update(self) -> None:
+        """Check the active pointer before retiring data after a failed update."""
+        try:
+            active = self._active_generation()
+        except (BotoCoreError, ClientError):
+            _logger.exception("Could not check ACTIVE after a failed DynamoDB update")
+            return
+        generation = self._base if active == self._stage else self._stage
+        if generation is not None:
+            self._retire_generation(generation)
 
     def prune_retired_generations(self) -> None:
         """Delete expired generations after allowing an hour for in-flight reads.
