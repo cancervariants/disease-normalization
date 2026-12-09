@@ -70,7 +70,7 @@ Finalize membership against the complete set of surviving and newly loaded conce
 
 DynamoDB stores each generation under a distinct partition key prefix. The examples omit that prefix. The source partition supports strongly consistent enumeration during source replacement.
 
-After building the indexes, switch `DATABASE` / `ACTIVE` with a single-item conditional write that checks the starting generation. Record retirement separately so the refresh can run on ScyllaDB Alternator. A failed retirement write can leave an inactive generation for manual cleanup. Run pruning between refreshes.
+Before writing data, persist a staging marker with the new generation ID and its starting generation. After building the indexes, switch `DATABASE` / `ACTIVE` with a single-item conditional write that checks the starting generation. Record retirement separately so the refresh can run on ScyllaDB Alternator. Remove the staging marker after retirement is recorded. At the start of the next refresh or during explicit pruning, reconcile leftover staging markers against `ACTIVE`. Recovery and refresh both require exclusive write access.
 
 | Item type | Example partition key | Example sort key | Contents |
 | --- | --- | --- | --- |

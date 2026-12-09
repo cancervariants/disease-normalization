@@ -8,12 +8,10 @@ operation resolves that pointer once and uses the same ID for its lookups.
 An update stages a new generation, copies forward records and metadata for
 sources that were not replaced, and builds references and memberships before
 publishing. The pointer changes only if it still matches the update's starting
-generation, or is still absent for the first publication. Retirement is
-recorded separately after the switch or after a failed update. A failure
-before the retirement marker is written can leave data that needs manual
-cleanup. Marked data stays available for an hour and can then be pruned by a
-later publication or an explicit call to ``prune_retired_generations()`` between
-updates.
+generation, or is still absent for the first publication. A staging marker
+written before any data makes interrupted loads discoverable. The next
+exclusive writer reconciles leftover staging markers against the active
+pointer. Retired data is eligible for pruning after an hour.
 """
 
 import logging
@@ -63,6 +61,7 @@ from disease.schemas import (
 _logger = logging.getLogger(__name__)
 _MAX_PARTITION_KEY_BYTES = 2048
 _GENERATION_GRACE_SECONDS = 3600
+_STAGED_GENERATIONS = "STAGED_GENERATIONS"
 _RETIRED_GENERATIONS = "RETIRED_GENERATIONS"
 
 
@@ -217,9 +216,14 @@ class DynamoDbDatabase(AbstractDatabase):
 
     def _begin_update(self) -> None:
         if self._stage is None:
-            self._base = self._active_generation()
-            self._stage = uuid4().hex
-            self._batch = self.diseases.batch_writer(overwrite_by_pkeys=["pk", "sk"])
+            base = self._active_generation()
+            self._recover_staged_generations(base)
+            stage = uuid4().hex
+            self.diseases.put_item(
+                Item={"pk": _STAGED_GENERATIONS, "sk": stage, "base": base}
+            )
+            batch = self.diseases.batch_writer(overwrite_by_pkeys=["pk", "sk"])
+            self._base, self._stage, self._batch = base, stage, batch
 
     def _reset_update(self) -> None:
         self._stage = self._base = self._batch = None
@@ -235,9 +239,9 @@ class DynamoDbDatabase(AbstractDatabase):
             msg = "A source update is already in progress"
             raise RuntimeError(msg)
         self._begin_update()
-        self._replaced.update(sources)
         self._managed = True
         try:
+            self._replaced.update(sources)
             yield
             self._publish()
         except BaseException:
@@ -345,10 +349,12 @@ class DynamoDbDatabase(AbstractDatabase):
                 ExpressionAttributeValues={":base": self._base},
             )
         self.diseases.put_item(**publication)
-        if self._base:
-            self._retire_generation(self._base)
         try:
-            self.prune_retired_generations()
+            self._finish_stage(generation, self._base)
+        except (BotoCoreError, ClientError):
+            _logger.exception("Could not finish DynamoDB staging bookkeeping")
+        try:
+            self._prune_retired_generations()
         except (BotoCoreError, ClientError):
             _logger.exception("Could not prune retired DynamoDB generations")
 
@@ -359,28 +365,45 @@ class DynamoDbDatabase(AbstractDatabase):
                     "pk": _RETIRED_GENERATIONS,
                     "sk": generation,
                     "delete_after": int(time()) + _GENERATION_GRACE_SECONDS,
-                }
+                },
+                ConditionExpression="attribute_not_exists(pk)",
             )
-        except (BotoCoreError, ClientError):
-            _logger.exception("Could not retire DynamoDB generation %s", generation)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+
+    def _finish_stage(self, stage: str, retired: str | None) -> None:
+        if retired is not None:
+            self._retire_generation(retired)
+        self.diseases.delete_item(Key={"pk": _STAGED_GENERATIONS, "sk": stage})
+
+    def _recover_staged_generations(self, active: str | None) -> None:
+        """Reconcile stages left by earlier writers under exclusive write access."""
+        for item in self._items(_STAGED_GENERATIONS):
+            stage = item["sk"]
+            self._finish_stage(stage, item["base"] if stage == active else stage)
 
     def _retire_after_failed_update(self) -> None:
         """Check the active pointer before retiring data after a failed update."""
         try:
             active = self._active_generation()
+            retired = self._base if active == self._stage else self._stage
+            self._finish_stage(self._stage, retired)
         except (BotoCoreError, ClientError):
-            _logger.exception("Could not check ACTIVE after a failed DynamoDB update")
-            return
-        generation = self._base if active == self._stage else self._stage
-        if generation is not None:
-            self._retire_generation(generation)
+            _logger.exception("Could not reconcile the failed DynamoDB update")
 
     def prune_retired_generations(self) -> None:
-        """Delete expired generations after allowing an hour for in-flight reads.
+        """Recover unfinished stages and delete expired generations between updates.
 
-        Publication runs this automatically. It can also be called between updates
-        to reclaim space once the grace period has elapsed.
+        The caller must have exclusive write access, just as for a refresh.
         """
+        if self._stage is not None:
+            msg = "Cannot recover staged generations during an update"
+            raise RuntimeError(msg)
+        self._recover_staged_generations(self._active_generation())
+        self._prune_retired_generations()
+
+    def _prune_retired_generations(self) -> None:
         expired = {
             item["sk"]
             for item in self._items(_RETIRED_GENERATIONS)

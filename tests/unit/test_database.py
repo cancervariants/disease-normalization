@@ -14,6 +14,7 @@ from ga4gh.va_spec.base import Condition, DataSet
 from disease.config import get_config
 from disease.database import create_db
 from disease.database.database import AbstractDatabase
+from disease.database.dynamodb import DynamoDbDatabase
 from disease.schemas import (
     PREFIX_LOOKUP,
     MatchType,
@@ -38,6 +39,65 @@ def db() -> Generator[AbstractDatabase]:
     finally:
         db_instance.drop_db()
         db_instance.complete_write_transaction()
+
+
+@pytest.mark.skipif(not IS_TEST_ENV, reason="not in test environment")
+@pytest.mark.parametrize("published", [False, True])
+def test_recover_interrupted_generation(
+    db: AbstractDatabase,
+    source_diseases: dict[str, Condition],
+    monkeypatch: pytest.MonkeyPatch,
+    published: bool,
+):
+    """A fresh client retires flushed data without deleting the active generation."""
+    if not isinstance(db, DynamoDbDatabase):
+        pytest.skip("DynamoDB generation recovery")
+
+    writer = create_db()
+    assert isinstance(writer, DynamoDbDatabase)
+    source = SourceName.DO
+    original = source_diseases["DOID:769"]
+    replacement = source_diseases["DOID:3908"]
+    with db.source_update([source]):
+        db.add_record(original, source)
+    base = db._active_generation()
+    assert base is not None
+
+    writer.add_record(replacement, source)
+    stage = writer._stage
+    assert stage is not None
+    if published:
+        # Interrupt after writing ACTIVE, before retirement or context cleanup.
+        def interrupt_retirement(*_args):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(writer, "_finish_stage", interrupt_retirement)
+        with pytest.raises(KeyboardInterrupt):
+            writer._publish()
+    else:
+        writer._batch.__exit__(None, None, None)
+
+    fresh_db = create_db()
+    assert isinstance(fresh_db, DynamoDbDatabase)
+    active, abandoned = (stage, base) if published else (base, stage)
+    assert fresh_db._active_generation() == active
+    abandoned_partition = f"{abandoned}#SOURCE#do"
+    assert list(fresh_db._items(abandoned_partition))
+
+    monkeypatch.setattr("disease.database.dynamodb.time", lambda: 100_000)
+    fresh_db.prune_retired_generations()
+    assert list(fresh_db._items(abandoned_partition))
+    assert not list(fresh_db._items("STAGED_GENERATIONS"))
+    assert {item["sk"] for item in fresh_db._items("RETIRED_GENERATIONS")} == {
+        abandoned
+    }
+
+    monkeypatch.setattr("disease.database.dynamodb.time", lambda: 104_000)
+    fresh_db.prune_retired_generations()
+    assert not list(fresh_db._items(abandoned_partition))
+    assert fresh_db._active_generation() == active
+    expected_id = replacement.id if published else original.id
+    assert expected_id in fresh_db.get_all_concept_ids()
 
 
 @pytest.mark.skipif(not IS_TEST_ENV, reason="not in test environment")
