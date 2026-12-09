@@ -7,7 +7,7 @@ if [ $EXIT_CODE -eq 0 ]; then
   echo "Data already exists. Skipping ETL."
 else
   echo "Database status check failed. Running ETL..."
-  disease-normalizer update --all
+  disease-normalizer update --all || exit $?
   echo "ETL completed."
 fi
 
