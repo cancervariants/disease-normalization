@@ -40,6 +40,7 @@ from disease.database.database import (
     AbstractDatabase,
     AwsEnvName,
     DatabaseException,
+    DatabaseInitializationException,
     DatabaseReadException,
     DatabaseWriteException,
     confirm_aws_db_use,
@@ -103,6 +104,9 @@ class DynamoDbDatabase(AbstractDatabase):
                 )
         else:
             endpoint_url = db_url or get_config().db_url
+            if not endpoint_url.lower().startswith(("http://", "https://")):
+                msg = "DynamoDB endpoint URL must start with http:// or https://."
+                raise DatabaseInitializationException(msg)
             click.echo(f"***Using Disease Database Endpoint: {endpoint_url}***")
             boto_params = {"region_name": region_name, "endpoint_url": endpoint_url}
 

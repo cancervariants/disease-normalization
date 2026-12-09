@@ -8,12 +8,14 @@ from collections import defaultdict
 from collections.abc import Generator
 
 import pytest
+from click.testing import CliRunner
 from ga4gh.core.models import ConceptMapping, Relation
 from ga4gh.va_spec.base import Condition, DataSet
 
+from disease.cli import cli
 from disease.config import get_config
 from disease.database import create_db
-from disease.database.database import AbstractDatabase
+from disease.database.database import AbstractDatabase, DatabaseInitializationException
 from disease.database.dynamodb import DynamoDbDatabase
 from disease.schemas import (
     PREFIX_LOOKUP,
@@ -25,6 +27,24 @@ from disease.schemas import (
 )
 
 IS_TEST_ENV = get_config().test
+
+
+def test_check_db_rejects_postgresql_url(monkeypatch: pytest.MonkeyPatch):
+    password = "example-password"  # noqa: S105
+    monkeypatch.delenv("DISEASE_NORM_ENV", raising=False)
+    monkeypatch.setenv(
+        "DISEASE_NORM_DB_URL", f"postgresql://user:{password}@localhost/disease"
+    )
+    get_config.cache_clear()
+    try:
+        result = CliRunner().invoke(cli, ["check-db"])
+    finally:
+        get_config.cache_clear()
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, DatabaseInitializationException)
+    assert password not in result.output
+    assert password not in str(result.exception)
 
 
 @pytest.fixture
