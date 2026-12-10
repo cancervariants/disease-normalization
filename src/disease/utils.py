@@ -48,7 +48,7 @@ def get_term_mappings(
     :return: Generator yielding mapping objects
     """
     if isinstance(scope, SourceName):
-        record_type = RecordType.IDENTITY
+        record_type = RecordType.SOURCE
         src_name = scope
     else:
         record_type = scope

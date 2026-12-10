@@ -2,7 +2,6 @@
 
 import json
 import logging
-import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -10,7 +9,7 @@ import click
 
 from disease import __version__
 from disease.config import get_config
-from disease.database.database import DatabaseException, create_db
+from disease.database.database import create_db
 from disease.schemas import RecordType, SourceName
 from disease.utils import get_source_meta, get_term_mappings, initialize_logs
 
@@ -76,93 +75,8 @@ def check_db(db_url: str, silent: bool) -> None:
 
 
 @cli.command()
-@click.option("--data_url", help="URL to data dump")
-@click.option("--db_url", help=URL_DESCRIPTION)
-@click.option("--silent", is_flag=True, default=False, help=SILENT_MODE_DESCRIPTION)
-def update_from_remote(data_url: str | None, db_url: str, silent: bool) -> None:
-    """Update data from remotely-hosted DB dump. By default, fetches from latest
-    available dump on VICC S3 bucket; specific URLs can be provided instead by
-    command line option or DISEASE_NORM_REMOTE_DB_URL environment variable.
-
-    \f
-    :param data_url: user-specified location to pull DB dump from
-    :param db_url: URL to normalizer database
-    :param silent: if true, suppress console output
-    """  # noqa: D301
-    _initialize_app()
-    if not click.confirm("Are you sure you want to overwrite existing data?"):
-        click.get_current_context().exit()
-    if not data_url:
-        data_url = os.environ.get("DISEASE_NORM_REMOTE_DB_URL")
-    db = create_db(db_url, False)
-    try:
-        db.load_from_remote(data_url)
-    except NotImplementedError:
-        if not silent:
-            click.echo(
-                f"Error: Fetching remote data dump not supported for {db.__class__.__name__}"
-            )
-        click.get_current_context().exit(1)
-    except DatabaseException as e:
-        if not silent:
-            click.echo(f"Encountered exception during update: {e!s}")
-        _logger.exception(
-            "Encountered exception. `data_url`=%s, `db_url`=%s", data_url, db_url
-        )
-        click.get_current_context().exit(1)
-    _logger.info("Successfully loaded data from remote snapshot.")
-
-
-@cli.command()
-@click.option(
-    "--output_directory",
-    "-o",
-    help="Output location to write to",
-    type=click.Path(exists=True, file_okay=False, dir_okay=True, path_type=Path),
-)
-@click.option("--db_url", help=URL_DESCRIPTION)
-@click.option("--silent", is_flag=True, default=False, help=SILENT_MODE_DESCRIPTION)
-def dump_database(output_directory: Path, db_url: str, silent: bool) -> None:
-    """Dump data from database into file.
-
-    DynamoDB export to existing `dynamodb_local_latest` directory:
-
-        $ disease-normalizer dump-database -o dynamodb_local_latest --db_url http://localhost:8001
-
-    \f
-    :param output_directory: path to existing directory
-    :param db_url: URL to normalizer database
-    :param silent: if True, suppress output to console
-    """  # noqa: D301
-    _initialize_app()
-    if not output_directory:
-        output_directory = Path()
-
-    db = create_db(db_url, False)
-    try:
-        db.export_db(output_directory)
-    except NotImplementedError:
-        msg = f"Error: Dumping data to file not supported for {db.__class__.__name__}"
-        if not silent:
-            click.echo(msg)
-        _logger.exception(msg)
-        click.get_current_context().exit(1)
-    except DatabaseException as e:
-        if not silent:
-            click.echo(f"Encountered exception during update: {e!s}")
-        _logger.exception(
-            "Encountered exception. `data_url`=%s, `db_url`=%s",
-            output_directory,
-            db_url,
-        )
-        click.get_current_context().exit(1)
-    _logger.info("Database dump successful.")
-
-
-@cli.command()
 @click.argument("sources", nargs=-1)
 @click.option("--all", "all_", is_flag=True, help="Update records for all sources.")
-@click.option("--normalize", is_flag=True, help="Create normalized records.")
 @click.option("--db_url", help=URL_DESCRIPTION)
 @click.option("--aws_instance", is_flag=True, help="Use cloud DynamodDB instance.")
 @click.option(
@@ -177,7 +91,6 @@ def update(
     aws_instance: bool,
     db_url: str,
     all_: bool,
-    normalize: bool,
     use_existing: bool,
     silent: bool,
 ) -> None:
@@ -185,16 +98,15 @@ def update(
 
     Valid SOURCES are "DO", "MONDO", "NCIt", "OMIM", and "OncoTree" (case is irrelevant).
 
-    SOURCES are optional, but if not provided, either --all or --normalize must be used.
+    Provide one or more SOURCES or use --all. Every source update includes normalization.
 
     For example, the following command will update DO and MONDO source records:
 
         $ disease-normalizer update DO MONDO
 
-    To completely reload all source records and construct normalized concepts, use the
-    --all and --normalize options:
+    To reload all source records, use --all:
 
-        $ disease-normalizer update --all --normalize
+        $ disease-normalizer update --all
 
     The Disease Normalizer will fetch the latest available data from all sources if local
     data is out-of-date. To suppress this and force usage of local files only, use the
@@ -207,27 +119,22 @@ def update(
     :param aws_instance: if true, use cloud instance
     :param db_url: URI pointing to database
     :param all_: if True, update all sources (ignore ``sources``)
-    :param normalize: if True, update normalized records
     :param use_existing: if True, use most recent local data instead of fetching latest version
     :param silent: if True, suppress console output
     """  # noqa: D301
     _initialize_app()
-    if len(sources) == 0 and (not all_) and (not normalize):
-        click.echo(
-            "Error: must provide SOURCES or at least one of --all, --normalize\n"
-        )
+    if not sources and not all_:
+        click.echo("Error: must provide SOURCES or --all\n")
         ctx = click.get_current_context()
         click.echo(ctx.get_help())
         ctx.exit(1)
 
     db = create_db(db_url, aws_instance)
 
-    processed_ids = None
     try:
         from disease.etl.update import (  # noqa: PLC0415
             update_all_sources,
-            update_normalized,
-            update_source,
+            update_sources,
         )
     except ImportError as e:
         click.echo(
@@ -235,8 +142,8 @@ def update(
         )
         click.get_current_context().exit(1)
     if all_:
-        processed_ids = update_all_sources(db, use_existing, silent=silent)
-    elif sources:
+        update_all_sources(db, use_existing, silent=silent)
+    else:
         parsed_sources = set()
         failed_source_names = []
         for source in sources:
@@ -249,16 +156,7 @@ def update(
             click.echo(f"Valid source options are {list(SourceName)}")
             click.get_current_context().exit(1)
 
-        working_processed_ids = set()
-        for source_name in parsed_sources:
-            working_processed_ids |= update_source(
-                source_name, db, use_existing=use_existing, silent=silent
-            )
-        if len(sources) == len(SourceName):
-            processed_ids = working_processed_ids
-
-    if normalize:
-        update_normalized(db, processed_ids, silent=silent)
+        update_sources(db, parsed_sources, use_existing, silent)
 
 
 @cli.command()

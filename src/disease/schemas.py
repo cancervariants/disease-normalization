@@ -247,7 +247,7 @@ class Disease(BaseModel):
 class RecordType(StrEnum):
     """Record item types."""
 
-    IDENTITY = "identity"
+    SOURCE = "identity"
     MERGER = "merger"
 
 

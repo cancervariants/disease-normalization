@@ -12,6 +12,10 @@ Before making changes, read the relevant [architecture decision records](docs/ad
 | Run the test suite | `uv run pytest` |
 | Apply lint fixes and format code | `uv run ruff check --fix && uv run ruff format` |
 
+## Supported database backends
+
+Currently, users can load data either with DynamoDB or Postgres, but Postgres is planned for deprecation. Local testing also makes use of ScyllaDB in place of DynamoDB, and no Dynamo operations should be used that aren't supported by ScyllaDB.
+
 ## Local databases and tests
 
 Agents may run tests with the endpoint and test mode configured in `.env`. The application loads these settings automatically. When `DISEASE_NORM_TEST=True`, the configured database is safe to reset. Pytest drops and recreates it at session startup, even for a single selected test.

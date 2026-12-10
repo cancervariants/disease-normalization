@@ -1,24 +1,37 @@
-"""Provide DynamoDB client."""
+"""Store Disease Normalizer data in DynamoDB as published generations.
 
-import atexit
-import datetime as dt
-import gzip
-import json
+Each generation contains source records, metadata, term references, and
+normalization memberships under keys scoped to its generation ID. The
+``DATABASE`` / ``ACTIVE`` item points to the published generation. Each read
+operation resolves that pointer once and uses the same ID for its lookups.
+
+An update stages a new generation, copies forward records and metadata for
+sources that were not replaced, and builds references and memberships before
+publishing. The pointer changes only if it still matches the update's starting
+generation, or is still absent for the first publication. A staging marker
+written before any data makes interrupted loads discoverable. The next
+exclusive writer reconciles leftover staging markers against the active
+pointer. Retired data is eligible for pruning after an hour.
+"""
+
 import logging
-import sys
-from collections.abc import Generator
+from collections import defaultdict
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
+from functools import lru_cache
+from hashlib import sha256
 from os import environ
-from pathlib import Path
-from timeit import default_timer as timer
-from typing import Any
+from time import sleep, time
+from uuid import uuid4
 
 import boto3
 import click
-from boto3.dynamodb.conditions import Attr, ConditionBase, Key
-from botocore.exceptions import ClientError
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import BotoCoreError, ClientError
 from ga4gh.core.models import ConceptMapping, Relation
 from ga4gh.va_spec.base import Condition, DataSet
 
+from disease.aggregation import aggregate_conditions
 from disease.config import get_config
 from disease.database.database import (
     AWS_ENV_VAR_NAME,
@@ -32,17 +45,24 @@ from disease.database.database import (
     confirm_aws_db_use,
 )
 from disease.schemas import (
+    NAMESPACE_LOOKUP,
     DataLicenseAttributes,
+    MatchType,
     RecordType,
     RefType,
     SourceDataSet,
     SourceMeta,
     SourceName,
+    SourcePriority,
     coding_to_concept_id,
     mapcon_to_disease,
 )
 
 _logger = logging.getLogger(__name__)
+_MAX_PARTITION_KEY_BYTES = 2048
+_GENERATION_GRACE_SECONDS = 3600
+_STAGED_GENERATIONS = "STAGED_GENERATIONS"
+_RETIRED_GENERATIONS = "RETIRED_GENERATIONS"
 
 
 class DynamoDbDatabase(AbstractDatabase):
@@ -95,16 +115,23 @@ class DynamoDbDatabase(AbstractDatabase):
             self.initialize_db()
 
         self.diseases = self.dynamodb.Table(self.disease_table)
-        self.batch = self.diseases.batch_writer()
-        self._cached_sources: dict[str, SourceMeta] = {}
-        atexit.register(self.close_connection)
+        self._base: str | None = None
+        self._stage: str | None = None
+        self._batch = None
+        self._replaced: set[SourceName] = set()
+        self._written: set[tuple[SourceName, str]] = set()
+        self._managed = False
 
     def list_tables(self) -> list[str]:
         """Return names of tables in database.
 
         :return: Table names in DynamoDB
         """
-        return self.dynamodb_client.list_tables()["TableNames"]
+        return [
+            name
+            for page in self.dynamodb_client.get_paginator("list_tables").paginate()
+            for name in page["TableNames"]
+        ]
 
     def drop_db(self) -> None:
         """Delete all tables from database. Requires manual confirmation.
@@ -118,426 +145,121 @@ class DynamoDbDatabase(AbstractDatabase):
         except DatabaseWriteException:
             _logger.exception("Encountered DB write error when trying to drop DB")
             raise
-        self.complete_write_transaction()
+        self._reset_update()
         if self.disease_table in self.list_tables():
-            self.dynamodb.Table(self.disease_table).delete()
+            table = self.dynamodb.Table(self.disease_table)
+            table.delete()
+            table.wait_until_not_exists()
 
-    def _create_diseases_table(self) -> None:
-        """Create Diseases table."""
-        self.dynamodb.create_table(
+    def check_schema_initialized(self) -> bool:
+        """Check the primary key and ownership index used by this storage layout."""
+        if self.disease_table not in self.list_tables():
+            return False
+        table = self.dynamodb.Table(self.disease_table)
+        return table.key_schema == [
+            {"AttributeName": "pk", "KeyType": "HASH"},
+            {"AttributeName": "sk", "KeyType": "RANGE"},
+        ] and any(
+            index["IndexName"] == "src_index"
+            and index["KeySchema"] == [{"AttributeName": "src_name", "KeyType": "HASH"}]
+            for index in table.global_secondary_indexes or []
+        )
+
+    def initialize_db(self) -> None:
+        """Create the diseases table, or validate an existing table before use."""
+        if self.disease_table in self.list_tables():
+            if not self.check_schema_initialized():
+                msg = "Incompatible DynamoDB schema."
+                raise DatabaseException(msg)
+            return
+        table = self.dynamodb.create_table(
             TableName=self.disease_table,
+            BillingMode="PAY_PER_REQUEST",
             KeySchema=[
-                {"AttributeName": "label_and_type", "KeyType": "HASH"},  # Partition key
-                {"AttributeName": "concept_id", "KeyType": "RANGE"},  # Sort key
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"},
             ],
             AttributeDefinitions=[
-                {"AttributeName": "label_and_type", "AttributeType": "S"},
-                {"AttributeName": "concept_id", "AttributeType": "S"},
-                {"AttributeName": "src_name", "AttributeType": "S"},
-                {"AttributeName": "item_type", "AttributeType": "S"},
+                {"AttributeName": name, "AttributeType": "S"}
+                for name in ("pk", "sk", "src_name")
             ],
             GlobalSecondaryIndexes=[
                 {
                     "IndexName": "src_index",
                     "KeySchema": [{"AttributeName": "src_name", "KeyType": "HASH"}],
                     "Projection": {"ProjectionType": "KEYS_ONLY"},
-                    "ProvisionedThroughput": {
-                        "ReadCapacityUnits": 10,
-                        "WriteCapacityUnits": 10,
-                    },
-                },
-                {
-                    "IndexName": "item_type_index",
-                    "KeySchema": [{"AttributeName": "item_type", "KeyType": "HASH"}],
-                    "Projection": {"ProjectionType": "KEYS_ONLY"},
-                    "ProvisionedThroughput": {
-                        "ReadCapacityUnits": 10,
-                        "WriteCapacityUnits": 10,
-                    },
-                },
+                }
             ],
-            ProvisionedThroughput={"ReadCapacityUnits": 10, "WriteCapacityUnits": 10},
         )
+        table.wait_until_exists()
 
-    def check_schema_initialized(self) -> bool:
-        """Check if database schema is properly initialized.
-
-        :return: True if DB appears to be fully initialized, False otherwise
-        """
-        existing_tables = self.list_tables()
-        exists = self.disease_table in existing_tables
-        if not exists:
-            _logger.info("%s is missing or unavailable.", self.disease_table)
-        return exists
-
-    def check_tables_populated(self) -> bool:
-        """Perform rudimentary checks to see if tables are populated.
-
-        Emphasis is on rudimentary -- if some fiendish element has deleted half of the
-        disease aliases, this method won't pick it up. It just wants to see if a few
-        critical tables have at least a small number of records.
-
-        :return: True if queries successful, false if DB appears empty
-        """
-        sources = self.diseases.query(
-            IndexName="item_type_index",
-            KeyConditionExpression=Key("item_type").eq("source"),
-        ).get("Items", [])
-        if len(sources) < len(SourceName):
-            _logger.info("Disease sources table is missing expected sources.")
-            return False
-
-        records = self.diseases.query(
-            IndexName="item_type_index",
-            KeyConditionExpression=Key("item_type").eq(RecordType.IDENTITY.value),
-            Limit=1,
-        )
-        if len(records.get("Items", [])) < 1:
-            _logger.info("Disease records index is empty.")
-            return False
-
-        normalized_records = self.diseases.query(
-            IndexName="item_type_index",
-            KeyConditionExpression=Key("item_type").eq(RecordType.MERGER.value),
-            Limit=1,
-        )
-        if len(normalized_records.get("Items", [])) < 1:
-            _logger.info("Normalized disease records index is empty.")
-            return False
-
-        return True
-
-    def initialize_db(self) -> None:
-        """Create disease_normalizer table if needed."""
-        if not self.check_schema_initialized():
-            self._create_diseases_table()
-
-    def get_source_metadata(self, src_name: str | SourceName) -> SourceMeta | None:
-        """Get license, versioning, data lookup, etc information for a source.
-
-        :param src_name: name of the source to get data for
-        :return: source metadata, if lookup is successful
-        """
-        if isinstance(src_name, SourceName):
-            src_name = src_name.value
-        if src_name in self._cached_sources:
-            return self._cached_sources[src_name]
-        hash_key = f"{src_name.lower()}##source"
-        sort_key = f"source:{src_name.lower()}"
-        retrieved_metadata = self.diseases.get_item(
-            Key={"label_and_type": hash_key, "concept_id": sort_key}
+    def _active_generation(self) -> str | None:
+        """Read the published generation ID consistently, or return None before publication."""
+        item = self.diseases.get_item(
+            Key={"pk": "DATABASE", "sk": "ACTIVE"}, ConsistentRead=True
         ).get("Item")
-        if not retrieved_metadata:
-            return None
-        dataset = SourceDataSet(**json.loads(retrieved_metadata["data"]))
+        return item["generation"] if item else None
 
-        # for now, restructure again into old dataset structure
-        formatted_metadata = SourceMeta(
-            data_license=dataset.license.name,
-            data_license_url=dataset.get_data_license_url(),
-            version=dataset.version,
-            data_url=dataset.get_data_url(),
-            rdp_url=dataset.get_rdp_url(),
-            data_license_attributes=DataLicenseAttributes(
-                **dataset.get_license_attributes()
-            ),
-        )
-        self._cached_sources[src_name] = formatted_metadata
-        return formatted_metadata
+    @staticmethod
+    def _source_key(generation: str, source: str, sk: str) -> dict:
+        return {"pk": f"{generation}#SOURCE#{source.lower()}", "sk": sk}
 
-    def get_record_by_id(
-        self,
-        concept_id: str,
-        case_sensitive: bool = True,
-        merge: bool = False,
-        *,
-        include_supplemental_mappings: bool = False,
-        apply_mapping_negations: bool = False,
-        as_condition: bool = False,
-    ) -> dict | Condition | None:
-        """Fetch record corresponding to provided concept ID
-
-        :param str concept_id: concept ID for disease record
-        :param bool case_sensitive: if true, performs exact lookup, which is more
-            efficient. Otherwise, performs filter operation, which doesn't require
-            correct casing.
-        :param bool merge: if true, look for merged record; look for identity record
-            otherwise.
-        :param include_supplemental_mappings: include separately stored supplemental mappings
-            for source records only. Stored merged records remain unchanged.
-            The legacy dict conversion does not preserve mapping provenance or
-            relation detail. Defaults to False.
-        :param apply_mapping_negations: filter rejected source assertions.
-        :param as_condition: return the native model with mapping predicates preserved.
-        :return: complete record, if match is found; None otherwise
-        """
-        self.complete_write_transaction()
-        try:
-            if merge:
-                pk = f"{concept_id.lower()}##{RecordType.MERGER.value}"
-            else:
-                pk = f"{concept_id.lower()}##{RecordType.IDENTITY.value}"
-            if case_sensitive:
-                response = self.diseases.get_item(
-                    Key={"label_and_type": pk, "concept_id": concept_id}
-                )
-                _record = response.get("Item")
-            else:
-                exp = Key("label_and_type").eq(pk)
-                response = self.diseases.query(KeyConditionExpression=exp)
-                _record = response["Items"][0]
-            if not _record:
-                return None
-            del _record["label_and_type"]
-        except ClientError as e:
-            _logger.exception(
-                "boto3 client error on get_records_by_id for search term %s: %s",
-                concept_id,
-                e.response["Error"]["Message"],
-            )
-            return None
-        except (KeyError, IndexError):  # record doesn't exist
-            return None
-        return self._format_record(
-            _record,
-            include_supplemental_mappings=include_supplemental_mappings,
-            apply_mapping_negations=apply_mapping_negations,
-            as_condition=as_condition,
-        )
-
-    def _format_record(
-        self,
-        _record: dict,
-        *,
-        include_supplemental_mappings: bool = False,
-        apply_mapping_negations: bool = False,
-        as_condition: bool = False,
-    ) -> dict | Condition:
-        """Convert a stored concept to the database response format."""
-        data = _record["data"]
-        concept = (
-            Condition.model_validate_json(data)
-            if isinstance(data, str)
-            else Condition(**data)
-        )
-        if apply_mapping_negations and _record["item_type"] == RecordType.IDENTITY:
-            concept = self._without_negated_mappings(
-                concept,
-                [
-                    ConceptMapping.model_validate(mapping)
-                    for mapping in _record.get("mapping_negations", [])
-                ],
-            )
-        if (
-            include_supplemental_mappings
-            and _record["item_type"] == RecordType.IDENTITY
-        ):
-            concept = self._with_supplemental_mappings(
-                concept,
-                [
-                    ConceptMapping.model_validate(m)
-                    for m in (_record.get("curated_mappings") or [])
-                ],
-            )
-        if as_condition:
-            return concept
-        record = mapcon_to_disease(concept).model_dump(
-            exclude_none=_record["item_type"] == RecordType.MERGER
-        )
-        if _record["item_type"] == RecordType.MERGER:
-            record["item_type"] = _record["item_type"]
-            return record
-        record["item_type"] = _record["item_type"]
-        record["merge_ref"] = _record.get("merge_ref")
-        record["src_name"] = _record["src_name"]
-        return record
-
-    def get_refs_by_type(
-        self,
-        search_term: str,
-        ref_type: RefType,
-        *,
-        include_supplemental: bool = True,
-    ) -> list[str]:
-        """Retrieve concept IDs for records matching the user's query. Other methods
-        are responsible for actually retrieving full records.
-
-        :param search_term: string to match against
-        :param ref_type: type of match to look for.
-        :param include_supplemental: use curated additions and negations.
-            False selects original source references.
-        :return: list of associated concept IDs. Empty if lookup fails.
-        """
-        self.complete_write_transaction()
-        term = search_term.lower()
-        pk = f"{term}##{ref_type.value.lower()}"
-        filter_exp = Key("label_and_type").eq(pk)
-        concept_ids = []
-        try:
-            matches = self.diseases.query(KeyConditionExpression=filter_exp)
-            while True:
-                concept_ids.extend(
-                    match["concept_id"]
-                    for match in matches.get("Items", [])
-                    if (
-                        (
-                            not match.get("is_negated", False)
-                            or match.get("has_supplemental", False)
-                        )
-                        if include_supplemental
-                        else not self._is_supplemental_ref(match, term, ref_type)
-                    )
-                )
-                last_key = matches.get("LastEvaluatedKey")
-                if not last_key:
-                    return concept_ids
-                matches = self.diseases.query(
-                    KeyConditionExpression=filter_exp, ExclusiveStartKey=last_key
-                )
-        except ClientError as e:
-            _logger.exception(
-                "boto3 client error on get_refs_by_type for search term %s: %s",
-                search_term,
-                e.response["Error"]["Message"],
-            )
-            return []
-
-    def _is_supplemental_ref(self, ref: dict, term: str, ref_type: RefType) -> bool:
-        """Resolve provenance for both current and legacy reference items."""
-        if "is_supplemental" in ref:
-            return ref["is_supplemental"]
-        if ref_type != RefType.XREFS:
-            return False
-
-        # Older xref items stored provenance only on the identity item.
-        concept_id = ref["concept_id"]
-        record = self.diseases.get_item(
-            Key={
-                "label_and_type": f"{concept_id.lower()}##{RecordType.IDENTITY.value}",
-                "concept_id": concept_id,
-            }
-        ).get("Item", {})
-        has_supplemental_match = any(
-            mapping.relation == Relation.EXACT_MATCH
-            and coding_to_concept_id(mapping.coding).lower() == term
-            for mapping in map(
-                ConceptMapping.model_validate, record.get("curated_mappings") or []
-            )
-        )
-        return has_supplemental_match and not any(
-            xref.lower() == term for xref in self._format_record(record)["xrefs"]
-        )
-
-    def get_all_concept_ids(self, source: SourceName | None = None) -> set[str]:
-        """Retrieve concept IDs for use in generating normalized records.
-
-        :param source: optionally, just get all IDs for a specific source
-        :return: Set of concept IDs as strings.
-        """
-        self.complete_write_transaction()
-        last_evaluated_key = None
-        concept_ids = []
-        params: dict[str, str | ConditionBase] = {
-            "ProjectionExpression": "concept_id",
-            "FilterExpression": Attr("item_type").eq(RecordType.IDENTITY.value),
-        }
-        if source is not None:
-            params["FilterExpression"] &= Attr("src_name").eq(source)
+    def _items(self, pk: str, **kwargs) -> Generator[dict, None, None]:
         while True:
-            if last_evaluated_key:
-                response = self.diseases.scan(
-                    ExclusiveStartKey=last_evaluated_key, **params
-                )
-            else:
-                response = self.diseases.scan(**params)
-            records = response["Items"]
-            concept_ids.extend(record["concept_id"] for record in records)
-            last_evaluated_key = response.get("LastEvaluatedKey")
-            if not last_evaluated_key:
-                break
-        return set(concept_ids)
+            page = self.diseases.query(
+                KeyConditionExpression=Key("pk").eq(pk), ConsistentRead=True, **kwargs
+            )
+            yield from page["Items"]
+            if "LastEvaluatedKey" not in page:
+                return
+            kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
-    def get_all_records(
-        self,
-        record_type: RecordType,
-        *,
-        include_supplemental_mappings: bool = False,
-        apply_mapping_negations: bool = False,
-    ) -> Generator[dict, None, None]:
-        """Retrieve all source or normalized records. Either return all source records,
-        or all records that qualify as "normalized" (i.e., merged groups + source
-        records that are otherwise ungrouped).
-        For example,
+    def _begin_update(self) -> None:
+        if self._stage is None:
+            base = self._active_generation()
+            self._recover_staged_generations(base)
+            stage = uuid4().hex
+            self.diseases.put_item(
+                Item={"pk": _STAGED_GENERATIONS, "sk": stage, "base": base}
+            )
+            batch = self.diseases.batch_writer(overwrite_by_pkeys=["pk", "sk"])
+            self._base, self._stage, self._batch = base, stage, batch
 
-        .. code-block:: pycon
+    def _reset_update(self) -> None:
+        self._stage = self._base = self._batch = None
+        self._written.clear()
+        self._replaced.clear()
 
-           >>> from disease.database import create_db
-           >>> from disease.schemas import RecordType
-           >>> db = create_db()
-           >>> for record in db.get_all_records(RecordType.MERGER):
-           >>>     pass  # do something
+    @contextmanager
+    def source_update(
+        self, sources: Iterable[SourceName]
+    ) -> Generator[None, None, None]:
+        """Replace selected releases and publish their indexes in a single update."""
+        if self._stage is not None or self._managed:
+            msg = "A source update is already in progress"
+            raise RuntimeError(msg)
+        self._begin_update()
+        self._managed = True
+        try:
+            self._replaced.update(sources)
+            yield
+            self._publish()
+        except BaseException:
+            self._retire_after_failed_update()
+            raise
+        finally:
+            self._managed = False
+            self._reset_update()
 
-        :param record_type: type of result to return
-        :param include_supplemental_mappings: include separately stored supplemental mappings
-            for source records only. Stored merged records remain unchanged.
-            The legacy dict conversion does not preserve mapping provenance or
-            relation detail. Defaults to False.
-        :param apply_mapping_negations: filter rejected source assertions.
-        :return: Generator that lazily provides records as they are retrieved
-        """
-        self.complete_write_transaction()
-        last_evaluated_key = None
-        while True:
-            if last_evaluated_key:
-                response = self.diseases.scan(
-                    ExclusiveStartKey=last_evaluated_key,
-                )
-            else:
-                response = self.diseases.scan()
-            records = response.get("Items", [])
-            for record in records:
-                incoming_record_type = record.get("item_type")
-                if record_type == RecordType.IDENTITY:
-                    if incoming_record_type == record_type:
-                        yield self._format_record(
-                            record,
-                            include_supplemental_mappings=include_supplemental_mappings,
-                            apply_mapping_negations=apply_mapping_negations,
-                        )
-                elif (
-                    incoming_record_type == RecordType.IDENTITY
-                    and not record.get("merge_ref")
-                ) or incoming_record_type == RecordType.MERGER:
-                    yield self._format_record(
-                        record,
-                        include_supplemental_mappings=include_supplemental_mappings,
-                        apply_mapping_negations=apply_mapping_negations,
-                    )
-            last_evaluated_key = response.get("LastEvaluatedKey")
-            if not last_evaluated_key:
-                break
+    def _put_source_item(self, source: SourceName, sk: str, **attributes) -> None:
+        self._begin_update()
+        key = self._source_key(self._stage, source, sk)
+        self._batch.put_item(Item={**key, "src_name": source.value, **attributes})
+        self._written.add((source, sk))
 
     def add_source_metadata(self, source_name: SourceName, source: DataSet) -> None:
-        """Add new source metadata entry.
-
-        :param source_name: name of source
-        :param source: source dataset description
-        :raise DatabaseWriteException: if write fails
-        """
-        hash_key = f"{source_name.value.lower()}##source"
-        sort_key = f"source:{source_name.value.lower()}"
-        data = source.model_dump_json(exclude_unset=True, exclude_none=True)
-        try:
-            self.diseases.put_item(
-                Item={
-                    "label_and_type": hash_key,
-                    "concept_id": sort_key,
-                    "item_type": "source",  # Required by the population check's index query.
-                    "data": data,
-                }
-            )
-        except ClientError as e:
-            raise DatabaseWriteException(e) from e
+        """Stage source metadata alongside the source's conditions."""
+        self._put_source_item(source_name, "METADATA", data=source.model_dump_json())
 
     def add_record(
         self,
@@ -547,313 +269,519 @@ class DynamoDbDatabase(AbstractDatabase):
         supplemental_mappings: list[ConceptMapping] | None = None,
         mapping_negations: list[ConceptMapping] | None = None,
     ) -> None:
-        """Add a source-derived record with separately stored supplemental mappings.
-
-        :param disease: source-derived disease record, including source-provided
-            mappings only
-        :param src_name: name of source for record
-        :param supplemental_mappings: supplemental mappings to store separately from the
-            source record. Supplemental exact matches are indexed as supplemental xrefs.
-        :param mapping_negations: curated rejections of source assertions.
-        """
+        """Stage a source condition and its separate curation."""
         concept_id = coding_to_concept_id(disease.primaryCoding)
-        if not concept_id:
-            raise ValueError
-        partition_key = f"{concept_id.lower()}##identity"
-        try:
-            self.batch.put_item(
-                Item={
-                    "label_and_type": partition_key,
-                    "concept_id": concept_id,
-                    "item_type": "identity",
-                    "src_name": src_name.value,
-                    "data": disease.model_dump(exclude_none=True, exclude_unset=True),
-                    "mapping_negations": [
-                        row.model_dump(mode="json", exclude_none=True)
-                        for row in mapping_negations or []
-                    ],
-                    "curated_mappings": [
-                        mapping.model_dump(
-                            mode="json", exclude_unset=True, exclude_none=True
-                        )
-                        for mapping in (supplemental_mappings or [])
-                    ],
-                }
-            )
-        except ClientError as e:
-            _logger.exception(
-                "boto3 client error on add_record for %s: %s",
-                concept_id,
-                e.response["Error"]["Message"],
-            )
-        if disease.name:
-            self._add_ref_record(disease.name, concept_id, RefType.LABEL, src_name)
-        if disease.aliases:
-            for alias in (a.lower() for a in disease.aliases):
-                self._add_ref_record(alias, concept_id, RefType.ALIASES, src_name)
-
-        def reference_key(mapping: ConceptMapping) -> tuple[RefType, str]:
-            ref_type = (
-                RefType.XREFS
-                if mapping.relation == Relation.EXACT_MATCH
-                else RefType.ASSOCIATED_WITH
-            )
-            return ref_type, coding_to_concept_id(mapping.coding).lower()
-
         corrected = self._without_negated_mappings(disease, mapping_negations or [])
-        accepted = {reference_key(mapping) for mapping in corrected.mappings or []}
-        supplemental_xrefs = {
-            coding_to_concept_id(mapping.coding).lower(): coding_to_concept_id(
-                mapping.coding
-            )
-            for mapping in supplemental_mappings or []
-            if mapping.relation == Relation.EXACT_MATCH
+        targets = {
+            coding_to_concept_id(m.coding).lower()
+            for m in [*(corrected.mappings or []), *(supplemental_mappings or [])]
+            if m.relation == Relation.EXACT_MATCH
         }
-        for ref_type, term in dict.fromkeys(map(reference_key, disease.mappings or [])):
-            has_supplemental = (
-                ref_type == RefType.XREFS
-                and supplemental_xrefs.pop(term, None) is not None
-            )
-            self._add_ref_record(
-                term,
-                concept_id,
-                ref_type,
-                src_name,
-                is_negated=(ref_type, term) not in accepted,
-                has_supplemental=has_supplemental,
-            )
-        for term in supplemental_xrefs.values():
-            self._add_ref_record(
-                term, concept_id, RefType.XREFS, src_name, is_supplemental=True
-            )
+        self._put_source_item(
+            src_name,
+            f"RECORD#{concept_id.lower()}",
+            concept_id=concept_id,
+            exact_targets=sorted(targets),
+            data=disease.model_dump_json(exclude_none=True),
+            curated_mappings=[m.model_dump_json() for m in supplemental_mappings or []],
+            mapping_negations=[m.model_dump_json() for m in mapping_negations or []],
+        )
 
-    def add_merged_record(self, record: Condition) -> None:
-        """Add merged record to database.
+    def delete_source(self, src_name: SourceName) -> None:
+        """Remove source-owned data and rebuild peers for surviving records."""
+        if self._stage is None:
+            base = self._active_generation()
+            if base is None or not next(
+                self._items(self._source_key(base, src_name, "")["pk"], Limit=1), None
+            ):
+                return
+            # Use the inspected generation in the conditional publication.
+            self._begin_update()
+            if self._base != base:
+                self._reset_update()
+                msg = "The published generation changed during source deletion"
+                raise DatabaseWriteException(msg)
+        self._replaced.add(src_name)
+        for source, sk in list(self._written):
+            if source == src_name:
+                self._batch.delete_item(Key=self._source_key(self._stage, source, sk))
+                self._written.remove((source, sk))
+        if not self._managed:
+            self.complete_write_transaction()
 
-        :param record: merged record to add
-        """
-        concept_id = record.id
-        params = {
-            "label_and_type": f"{concept_id.lower()}##{RecordType.MERGER.value}",
-            "concept_id": concept_id,
-            "item_type": RecordType.MERGER.value,
-            "data": record.model_dump_json(exclude_unset=True, exclude_none=True),
+    def complete_write_transaction(self) -> None:
+        """Flush staged writes. A managed multi-source update publishes on exit."""
+        if self._stage is None:
+            return
+        if self._managed:
+            self._batch.__exit__(None, None, None)
+            return
+        try:
+            self._publish()
+        except BaseException:
+            self._retire_after_failed_update()
+            raise
+        finally:
+            self._reset_update()
+
+    def _publish(self) -> None:
+        """Finish the staged generation and conditionally make it active."""
+        generation = self._stage
+        if self._base:
+            for source in SourceName:
+                if source in self._replaced:
+                    continue
+                pk = self._source_key(self._base, source, "")["pk"]
+                for item in self._items(pk):
+                    if (source, item["sk"]) not in self._written:
+                        item.update(self._source_key(generation, source, item["sk"]))
+                        self._batch.put_item(Item=item)
+        self._batch.__exit__(None, None, None)
+        self._build_indexes(generation)
+        publication = {
+            "Item": {"pk": "DATABASE", "sk": "ACTIVE", "generation": generation},
+            "ConditionExpression": "attribute_not_exists(pk)",
         }
-        try:
-            self.batch.put_item(Item=params)
-        except ClientError as e:
-            _logger.exception(
-                "boto3 client error on add_record for %s: %s",
-                concept_id,
-                e.response["Error"]["Message"],
+        if self._base:
+            publication.update(
+                ConditionExpression="#generation = :base",
+                ExpressionAttributeNames={"#generation": "generation"},
+                ExpressionAttributeValues={":base": self._base},
             )
+        self.diseases.put_item(**publication)
+        try:
+            self._finish_stage(generation, self._base)
+        except (BotoCoreError, ClientError):
+            _logger.exception("Could not finish DynamoDB staging bookkeeping")
+        try:
+            self._prune_retired_generations()
+        except (BotoCoreError, ClientError):
+            _logger.exception("Could not prune retired DynamoDB generations")
 
-    def _add_ref_record(
-        self,
-        term: str,
-        concept_id: str,
-        ref_type: str,
-        src_name: SourceName,
-        *,
-        is_supplemental: bool = False,
-        is_negated: bool = False,
-        has_supplemental: bool = False,
-    ) -> None:
-        """Add auxiliary/reference record to database.
+    def _retire_generation(self, generation: str) -> None:
+        try:
+            self.diseases.put_item(
+                Item={
+                    "pk": _RETIRED_GENERATIONS,
+                    "sk": generation,
+                    "delete_after": int(time()) + _GENERATION_GRACE_SECONDS,
+                },
+                ConditionExpression="attribute_not_exists(pk)",
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
 
-        :param str term: referent term
-        :param str concept_id: concept ID to refer to
-        :param str ref_type: one of {'alias', 'label', 'xref',
-            'associated_with'}
-        :param src_name: name of source for record
-        :param is_supplemental: whether the reference comes from a supplemental mapping
+    def _finish_stage(self, stage: str, retired: str | None) -> None:
+        if retired is not None:
+            self._retire_generation(retired)
+        self.diseases.delete_item(Key={"pk": _STAGED_GENERATIONS, "sk": stage})
+
+    def _recover_staged_generations(self, active: str | None) -> None:
+        """Reconcile stages left by earlier writers under exclusive write access."""
+        for item in self._items(_STAGED_GENERATIONS):
+            stage = item["sk"]
+            self._finish_stage(stage, item["base"] if stage == active else stage)
+
+    def _retire_after_failed_update(self) -> None:
+        """Check the active pointer before retiring data after a failed update."""
+        try:
+            active = self._active_generation()
+            retired = self._base if active == self._stage else self._stage
+            self._finish_stage(self._stage, retired)
+        except (BotoCoreError, ClientError):
+            _logger.exception("Could not reconcile the failed DynamoDB update")
+
+    def prune_retired_generations(self) -> None:
+        """Recover unfinished stages and delete expired generations between updates.
+
+        The caller must have exclusive write access, just as for a refresh.
         """
-        label_and_type = f"{term.lower()}##{ref_type}"
-        record = {
-            "label_and_type": label_and_type,
-            "concept_id": concept_id,
-            "src_name": src_name.value,
-            "item_type": ref_type,
-            "is_supplemental": is_supplemental,
-            "is_negated": is_negated,
-            "has_supplemental": has_supplemental,
+        if self._stage is not None:
+            msg = "Cannot recover staged generations during an update"
+            raise RuntimeError(msg)
+        self._recover_staged_generations(self._active_generation())
+        self._prune_retired_generations()
+
+    def _prune_retired_generations(self) -> None:
+        expired = {
+            item["sk"]
+            for item in self._items(_RETIRED_GENERATIONS)
+            if item["delete_after"] <= time()
         }
-        try:
-            self.batch.put_item(Item=record)
-        except ClientError as e:
-            _logger.exception(
-                "boto3 client error adding reference %s for %s with match type %s: %s",
-                term,
-                concept_id,
-                ref_type,
-                e.response["Error"]["Message"],
+        if not expired:
+            return
+        expired.discard(self._active_generation())
+        if not expired:
+            return
+        pages = self.dynamodb_client.get_paginator("scan").paginate(
+            TableName=self.disease_table,
+            ConsistentRead=True,
+            ProjectionExpression="pk, sk",
+        )
+        with self.diseases.batch_writer() as writer:
+            for page in pages:
+                for item in page["Items"]:
+                    if item["pk"]["S"].partition("#")[0] in expired:
+                        writer.delete_item(
+                            Key={"pk": item["pk"]["S"], "sk": item["sk"]["S"]}
+                        )
+        for generation in expired:
+            self.diseases.delete_item(
+                Key={"pk": _RETIRED_GENERATIONS, "sk": generation}
             )
 
-    def update_merge_ref(self, concept_id: str, merge_ref: Any) -> None:  # noqa: ANN401
-        """Update the merged record reference of an individual record to a new value.
-
-        :param concept_id: record to update
-        :param merge_ref: new ref value
-        :raise DatabaseWriteException: if attempting to update non-existent record
-        """
-        self.complete_write_transaction()
-        label_and_type = f"{concept_id.lower()}##identity"
-        key = {"label_and_type": label_and_type, "concept_id": concept_id}
-        update_expression = "set merge_ref=:r"
-        update_values = {":r": merge_ref}
-        condition_expression = "attribute_exists(label_and_type)"
-        try:
-            self.diseases.update_item(
-                Key=key,
-                UpdateExpression=update_expression,
-                ExpressionAttributeValues=update_values,
-                ConditionExpression=condition_expression,
+    def _condition(self, item: dict, supplemental: bool, negations: bool) -> Condition:
+        condition = Condition.model_validate_json(item["data"])
+        if negations:
+            condition = self._without_negated_mappings(
+                condition,
+                [
+                    ConceptMapping.model_validate_json(m)
+                    for m in item["mapping_negations"]
+                ],
             )
-        except ClientError as e:
-            code = e.response.get("Error", {}).get("Code")
-            if code == "ConditionalCheckFailedException":
-                msg = f"No such record exists for keys {label_and_type}, {concept_id}"
-                raise DatabaseWriteException(msg) from e
-            _logger.exception(
-                "boto3 client error in `database.update_record()`: %s",
-                e.response["Error"]["Message"],
+        if supplemental and item["curated_mappings"]:
+            condition = self._with_supplemental_mappings(
+                condition,
+                [
+                    ConceptMapping.model_validate_json(m)
+                    for m in item["curated_mappings"]
+                ],
             )
+        return condition
 
-    def delete_normalized_concepts(self) -> None:
-        """Remove merged records from the database. Use when performing a new update
-        of normalized data.
+    def _records(
+        self, generation: str, sources: Iterable[SourceName], **kwargs
+    ) -> Generator[dict, None, None]:
+        for source in sources:
+            pk = self._source_key(generation, source, "")["pk"]
+            for item in self._items(pk, **kwargs):
+                if item["sk"].startswith("RECORD#"):
+                    yield item
 
-        :raise DatabaseReadException: if DB client requires separate read calls and
-            encounters a failure in the process
-        :raise DatabaseWriteException: if deletion call fails
-        """
-        self.complete_write_transaction()
-        for record in self.get_all_records(RecordType.IDENTITY):
-            if record.get("merge_ref"):
-                self.diseases.update_item(
-                    Key={
-                        "label_and_type": f"{record['concept_id'].lower()}##identity",
-                        "concept_id": record["concept_id"],
-                    },
-                    UpdateExpression="REMOVE merge_ref",
+    @staticmethod
+    def _references(
+        item: dict,
+    ) -> Generator[tuple[str, str, str, bool, bool], None, None]:
+        condition = Condition.model_validate_json(item["data"])
+        concept_id = item["concept_id"]
+        yield concept_id, "concept_id", "", False, False
+        namespace, _, local_id = concept_id.lower().partition(":")
+        if any(
+            namespace == ns and local_id.startswith(prefix)
+            for prefix, ns in NAMESPACE_LOOKUP.items()
+        ):
+            yield local_id, "concept_id", "", False, False
+        if condition.name:
+            yield condition.name, "label", "", False, False
+        for alias in condition.aliases or []:
+            yield alias, "alias", "", False, False
+        rejected = {
+            (coding_to_concept_id(m.coding).lower(), m.relation)
+            for m in map(ConceptMapping.model_validate_json, item["mapping_negations"])
+        }
+        for supplemental, mappings in (
+            (False, condition.mappings or []),
+            (True, map(ConceptMapping.model_validate_json, item["curated_mappings"])),
+        ):
+            for mapping in mappings:
+                term = coding_to_concept_id(mapping.coding).lower()
+                kind = (
+                    "xref"
+                    if mapping.relation == Relation.EXACT_MATCH
+                    else "associated_with"
                 )
-        while True:
-            with self.diseases.batch_writer(
-                overwrite_by_pkeys=["label_and_type", "concept_id"]
-            ) as batch:
-                try:
-                    response = self.diseases.query(
-                        IndexName="item_type_index",
-                        KeyConditionExpression=Key("item_type").eq(
-                            RecordType.MERGER.value
-                        ),
+                negated = not supplemental and (term, mapping.relation) in rejected
+                yield (
+                    term,
+                    kind,
+                    Relation(mapping.relation).value,
+                    supplemental,
+                    negated,
+                )
+
+    def _build_indexes(self, generation: str) -> None:
+        """Build the undirected graph using effective exact matches between loaded IDs."""
+        owners = {}
+        edges = defaultdict(set)
+        for item in self._records(
+            generation,
+            SourceName,
+            ProjectionExpression="sk, concept_id, src_name, exact_targets",
+        ):
+            concept = item["concept_id"].lower()
+            if concept in owners:
+                msg = f"Multiple sources own {concept}"
+                raise DatabaseWriteException(msg)
+            owners[concept] = item["src_name"]
+            edges[concept].update(item["exact_targets"])
+        loaded = set(owners)
+        for concept in owners:
+            edges[concept].intersection_update(loaded)
+            for peer in tuple(edges[concept]):
+                edges[peer].add(concept)
+
+        grouped = set()
+        remaining = loaded
+        with self.diseases.batch_writer(overwrite_by_pkeys=["pk", "sk"]) as writer:
+            while remaining:
+                seed = remaining.pop()
+                component = {seed}
+                stack = [seed]
+                while stack:
+                    neighbors = edges[stack.pop()] & remaining
+                    remaining.difference_update(neighbors)
+                    component.update(neighbors)
+                    stack.extend(neighbors)
+                if len(component) == 1:
+                    continue
+                grouped.update(component)
+                members = sorted(component)
+                for concept in members:
+                    writer.put_item(
+                        Item={
+                            "pk": f"{generation}#CONCEPT#{concept}",
+                            "sk": "MEMBERSHIP",
+                            "src_name": owners[concept],
+                            "peers": {
+                                peer: owners[peer]
+                                for peer in members
+                                if peer != concept
+                            },
+                        }
                     )
-                except ClientError as e:
-                    raise DatabaseReadException(e) from e
-                records = response["Items"]
-                if not records:
-                    break
-                for record in records:
-                    batch.delete_item(
-                        Key={
-                            "label_and_type": record["label_and_type"],
-                            "concept_id": record["concept_id"],
+            for item in self._records(generation, SourceName):
+                concept = item["concept_id"].lower()
+                for term, kind, predicate, supplemental, negated in self._references(
+                    item
+                ):
+                    normalized = term.strip().lower()
+                    if not normalized:
+                        continue
+                    writer.put_item(
+                        Item={
+                            "pk": self._term_partition(generation, normalized),
+                            "sk": f"{kind}#{int(supplemental)}#{predicate}#{concept}",
+                            "concept_id": concept,
+                            "src_name": item["src_name"],
+                            "ref_type": kind,
+                            "is_supplemental": supplemental,
+                            "is_negated": negated,
+                            "grouped": concept in grouped,
                         }
                     )
 
-    def delete_source(self, src_name: SourceName) -> None:
-        """Delete all data for a source. Use when updating source data.
+    def _read_generation(self) -> str | None:
+        """Publish pending standalone writes before resolving the generation for a read."""
+        if self._stage and not self._managed:
+            self.complete_write_transaction()
+        return self._active_generation()
 
-        :param src_name: name of source to delete
-        :raise DatabaseReadException: if DB client requires separate read calls and
-            encounters a failure in the process
-        :raise DatabaseWriteException: if deletion call fails
-        """
-        self.complete_write_transaction()
-        while True:
-            try:
-                response = self.diseases.query(
-                    IndexName="src_index",
-                    KeyConditionExpression=Key("src_name").eq(src_name.value),
+    def get_source_metadata(self, src_name: str | SourceName) -> SourceMeta | None:
+        """Read metadata from the published generation."""
+        generation = self._read_generation()
+        if not generation:
+            return None
+        return self._metadata(generation, src_name)
+
+    @lru_cache(maxsize=32)  # noqa: B019 -- published generations are immutable
+    def _metadata(self, generation: str, src_name: str) -> SourceMeta | None:
+        item = self.diseases.get_item(
+            Key=self._source_key(generation, src_name, "METADATA"), ConsistentRead=True
+        ).get("Item")
+        if not item:
+            return None
+        dataset = SourceDataSet.model_validate_json(item["data"])
+        return SourceMeta(
+            data_license=dataset.license.name,
+            data_license_url=dataset.get_data_license_url(),
+            version=dataset.version,
+            data_url=dataset.get_data_url(),
+            rdp_url=dataset.get_rdp_url(),
+            data_license_attributes=DataLicenseAttributes(
+                **dataset.get_license_attributes()
+            ),
+        )
+
+    @staticmethod
+    def _term_partition(generation: str, term: str) -> str:
+        key = f"{generation}#TERM#{term.strip().lower()}"
+        if len(key.encode()) <= _MAX_PARTITION_KEY_BYTES:
+            return key
+        return f"{generation}#LONG_TERM#{sha256(key.encode()).hexdigest()}"
+
+    def _matches(
+        self, generation: str | None, term: str, supplemental: bool, negations: bool
+    ) -> Generator[dict, None, None]:
+        if generation:
+            for ref in self._items(self._term_partition(generation, term)):
+                if (supplemental or not ref["is_supplemental"]) and (
+                    not negations or not ref["is_negated"]
+                ):
+                    yield ref
+
+    def _fetch(
+        self,
+        generation: str,
+        owners: dict[str, str],
+        supplemental: bool,
+        negations: bool,
+    ) -> dict[str, Condition]:
+        keys = [
+            self._source_key(generation, source, f"RECORD#{concept}")
+            for concept, source in owners.items()
+        ]
+        records = {}
+        for start in range(0, len(keys), 100):
+            request = {
+                self.disease_table: {
+                    "Keys": keys[start : start + 100],
+                    "ConsistentRead": True,
+                }
+            }
+            for attempt in range(10):
+                page = self.dynamodb.batch_get_item(RequestItems=request)
+                for item in page["Responses"].get(self.disease_table, []):
+                    records[item["concept_id"].lower()] = self._condition(
+                        item, supplemental, negations
+                    )
+                request = page.get("UnprocessedKeys")
+                if not request:
+                    break
+                sleep(min(0.05 * 2**attempt, 2))
+            else:
+                msg = "DynamoDB left source records unprocessed"
+                raise DatabaseReadException(msg)
+        if len(records) != len(owners):
+            msg = "Missing source records in the published generation"
+            raise DatabaseReadException(msg)
+        return records
+
+    def get_source_records(
+        self,
+        term: str,
+        *,
+        ref_type: RefType | None = None,
+        include_supplemental_mappings: bool = True,
+        apply_mapping_negations: bool = True,
+        sources: list[SourceName] | None = None,
+    ) -> dict[SourceName, dict[MatchType, list[Condition]]]:
+        """Return eligible matching conditions grouped by source and match type."""
+        generation = self._read_generation()
+        if not generation:
+            return {}
+        matches = defaultdict(set)
+        owners = {}
+        for ref in self._matches(
+            generation, term, include_supplemental_mappings, apply_mapping_negations
+        ):
+            source = SourceName(ref["src_name"])
+            if (sources is not None and source not in sources) or (
+                ref_type and ref_type != ref["ref_type"]
+            ):
+                continue
+            concept = ref["concept_id"]
+            matches[source, MatchType[ref["ref_type"].upper()]].add(concept)
+            owners[concept] = source
+        records = self._fetch(
+            generation, owners, include_supplemental_mappings, apply_mapping_negations
+        )
+        result = {}
+        for (source, kind), ids in matches.items():
+            result.setdefault(source, {})[kind] = [records[i] for i in sorted(ids)]
+        return result
+
+    def get_normalization_members(self, term: str) -> tuple[MatchType, list[Condition]]:
+        """Resolve the best augmented match and retrieve its connected component."""
+        generation = self._read_generation()
+        term = term.strip().lower().removeprefix("normalize.disease.")
+        kinds = ["concept_id", *(r.value for r in RefType)]
+        winner = min(
+            self._matches(generation, term, True, True),
+            key=lambda r: (
+                not r["grouped"],
+                kinds.index(r["ref_type"]),
+                SourcePriority[r["src_name"].upper()],
+                r["concept_id"],
+            ),
+            default=None,
+        )
+        if winner is None:
+            return MatchType.NO_MATCH, []
+        concept = winner["concept_id"]
+        owners = self._member_owners(generation, concept, winner["src_name"])
+        records = self._fetch(generation, owners, True, True)
+        return MatchType[winner["ref_type"].upper()], [
+            records[i] for i in sorted(records)
+        ]
+
+    def _member_owners(
+        self, generation: str, concept: str, source: str
+    ) -> dict[str, str]:
+        membership = self.diseases.get_item(
+            Key={"pk": f"{generation}#CONCEPT#{concept}", "sk": "MEMBERSHIP"},
+            ConsistentRead=True,
+        ).get("Item", {})
+        return {concept: source, **membership.get("peers", {})}
+
+    def get_all_concept_ids(self, source: SourceName | None = None) -> set[str]:
+        """List source concept IDs in the published generation."""
+        generation = self._read_generation()
+        return (
+            {
+                item["concept_id"]
+                for item in self._records(
+                    generation, [source] if source else SourceName
                 )
-            except ClientError as e:
-                raise DatabaseReadException(e) from e
-            records = response["Items"]
-            if not records:
-                break
-            with self.diseases.batch_writer(
-                overwrite_by_pkeys=["label_and_type", "concept_id"]
-            ) as batch:
-                try:
-                    for record in records:
-                        batch.delete_item(
-                            Key={
-                                "label_and_type": record["label_and_type"],
-                                "concept_id": record["concept_id"],
-                            }
-                        )
-                except ClientError as e:
-                    raise DatabaseWriteException(e) from e
+            }
+            if generation
+            else set()
+        )
 
-    def complete_write_transaction(self) -> None:
-        """Conclude transaction or batch writing if relevant."""
-        self.batch.__exit__(*sys.exc_info())
-        self.batch = self.diseases.batch_writer()
+    def get_all_records(
+        self,
+        record_type: RecordType = RecordType.SOURCE,
+        *,
+        include_supplemental_mappings: bool = False,
+        apply_mapping_negations: bool = False,
+    ) -> Generator[dict, None, None]:
+        """Iterate source records or aggregate each published component once."""
+        generation = self._read_generation()
+        if not generation:
+            return
+        seen = set()
+        for item in self._records(generation, SourceName):
+            concept = item["concept_id"].lower()
+            if concept in seen:
+                continue
+            if record_type == RecordType.MERGER:
+                owners = self._member_owners(generation, concept, item["src_name"])
+                seen.update(owners)
+                condition = aggregate_conditions(
+                    list(self._fetch(generation, owners, True, True).values())
+                )
+                source = owners[coding_to_concept_id(condition.primaryCoding).lower()]
+            else:
+                condition = self._condition(
+                    item, include_supplemental_mappings, apply_mapping_negations
+                )
+                source = item["src_name"]
+            yield {**mapcon_to_disease(condition).model_dump(), "src_name": source}
+
+    def check_tables_populated(self) -> bool:
+        """Check that the published generation has source metadata and conditions."""
+        generation = self._read_generation()
+        if not generation:
+            return False
+        for source in SourceName:
+            key = self._source_key(generation, source, "METADATA")
+            if "Item" not in self.diseases.get_item(Key=key, ConsistentRead=True):
+                return False
+        return next(self._records(generation, SourceName), None) is not None
 
     def close_connection(self) -> None:
-        """Perform any manual connection closure procedures if necessary."""
-        self.batch.__exit__(*sys.exc_info())
-
-    def load_from_remote(self, url: str | None = None) -> None:
-        """Load DB from remote dump. Not available for DynamoDB database backend.
-
-        :param url: remote location to retrieve gzipped dump file from
-        """
-        raise NotImplementedError
-
-    def export_db(self, output_directory: Path) -> None:
-        """Dump DB to specified location.
-
-        :param output_directory: path to directory to save DB dump in
-        :return: Nothing, but saves dump to gzip file named
-            `disease_norm_<date and time>.ndjson.gz`
-        :raise ValueError: if output directory isn't a directory or doesn't exist
-        """
-        if not output_directory.is_dir() or not output_directory.exists():
-            err_msg = (
-                f"Output location {output_directory} isn't a directory or doesn't exist"
-            )
-            raise ValueError(err_msg)
-
-        now = dt.datetime.now(tz=dt.UTC).strftime("%Y%m%d%H%M%S")
-        output_location = output_directory / f"disease_norm_{now}.ndjson.gz"
-
-        last_key = None
-        _logger.info("Exporting DynamoDB...")
-        n_items = 0
-        start = timer()
-
-        with gzip.open(output_location, "wt", encoding="utf-8") as f:
-            while True:
-                kwargs = {
-                    "TableName": self.disease_table,
-                    "Limit": 1000,
-                }
-                if last_key:
-                    kwargs["ExclusiveStartKey"] = last_key
-
-                resp = self.dynamodb_client.scan(**kwargs)
-
-                for item in resp.get("Items", []):
-                    f.write(json.dumps({"Item": item}) + "\n")
-                    n_items += 1
-
-                last_key = resp.get("LastEvaluatedKey")
-                if not last_key:
-                    break
-
-        end = timer()
-        _logger.debug(
-            "Exported %i items in %.2f seconds to %s", n_items, end - start, f.name
-        )
-        _logger.info("Export to DynamoDB successful.")
+        """Discard unpublished work and close the underlying clients."""
+        self._reset_update()
+        self.dynamodb.meta.client.close()
+        self.dynamodb_client.close()

@@ -7,11 +7,10 @@ database connection.
 
 import abc
 import sys
-from collections.abc import Generator
+from collections.abc import Collection, Generator
+from contextlib import AbstractContextManager
 from enum import StrEnum
 from os import environ
-from pathlib import Path
-from typing import Any
 
 import click
 from ga4gh.core.models import ConceptMapping
@@ -19,6 +18,7 @@ from ga4gh.va_spec.base import Condition, DataSet
 
 from disease.config import get_config
 from disease.schemas import (
+    MatchType,
     RecordType,
     RefType,
     ServiceEnvironment,
@@ -118,11 +118,39 @@ class AbstractDatabase(abc.ABC):
         """
 
     @abc.abstractmethod
+    def add_source_metadata(self, source_name: SourceName, source: DataSet) -> None:
+        """Add new source metadata entry.
+
+        :param source_name: name of source
+        :param source: source dataset description
+        :raise DatabaseWriteException: if write fails
+        """
+
+    @abc.abstractmethod
     def get_source_metadata(self, src_name: str | SourceName) -> SourceMeta | None:
         """Get license, versioning, data lookup, etc information for a source.
 
         :param src_name: name of the source to get data for
         :return: source metadata, if lookup is successful
+        """
+
+    @abc.abstractmethod
+    def add_record(
+        self,
+        disease: Condition,
+        src_name: SourceName,
+        *,
+        supplemental_mappings: list[ConceptMapping] | None = None,
+        mapping_negations: list[ConceptMapping] | None = None,
+    ) -> None:
+        """Add a source-derived record with separately stored supplemental mappings.
+
+        :param disease: source-derived disease record, including source-provided
+            mappings only
+        :param src_name: name of source for record
+        :param supplemental_mappings: supplemental mappings to store separately from the
+            source record. Omitted, None, and empty lists mean no curated mappings.
+        :param mapping_negations: curated rejections of source assertions.
         """
 
     @staticmethod
@@ -157,52 +185,45 @@ class AbstractDatabase(abc.ABC):
         ]
         return concept.model_copy(update={"mappings": mappings or None})
 
-    @abc.abstractmethod
-    def get_record_by_id(
+    def source_update(self, sources: Collection[SourceName]) -> AbstractContextManager:
+        """Replace the selected releases atomically on successful context exit."""
+        raise NotImplementedError
+
+    def get_source_records(
         self,
-        concept_id: str,
-        case_sensitive: bool = True,
-        merge: bool = False,
+        term: str,
         *,
-        include_supplemental_mappings: bool = False,
-        apply_mapping_negations: bool = False,
-        as_condition: bool = False,
-    ) -> dict | Condition | None:
-        """Fetch record corresponding to provided concept ID
+        ref_type: RefType | None = None,
+        include_supplemental_mappings: bool = True,
+        apply_mapping_negations: bool = True,
+        sources: list[SourceName] | None = None,
+    ) -> dict[SourceName, dict[MatchType, list[Condition]]]:
+        """Return matching source conditions grouped by source and match type.
 
-        :param concept_id: concept ID for record
-        :param case_sensitive: if true, performs exact lookup, which may be quicker.
-            Otherwise, performs filter operation, which doesn't require correct casing.
-        :param merge: if true, look for merged record; look for identity
-            record otherwise.
-        :param include_supplemental_mappings: include separately stored supplemental mappings
-            for source records only. Stored merged records remain unchanged.
-            The legacy dict conversion does not preserve mapping provenance or
-            relation detail. Defaults to False.
-        :param apply_mapping_negations: filter rejected source assertions. This flag
-            and include_supplemental_mappings are temporary until the GKM-only
-            retrieval API moves augmented record construction to a shared resolver.
-        :param as_condition: return the native model with mapping predicates preserved.
-        :return: complete record, if match is found; None otherwise
+        Apply mapping filters to individual assertions before deduplicating matches.
+        Apply the same mapping view when constructing the returned conditions.
+
+        :param term: search term, including a source concept ID
+        :param ref_type: reference type to match, or None for all match types
+        :param include_supplemental_mappings: include supplemental assertions
+        :param apply_mapping_negations: exclude source assertions rejected by curation
+        :param sources: restrict matches to these sources, or None for all sources
+        :return: matching conditions, or an empty dict if no records match
         """
+        raise NotImplementedError
 
-    @abc.abstractmethod
-    def get_refs_by_type(
-        self,
-        search_term: str,
-        ref_type: RefType,
-        *,
-        include_supplemental: bool = True,
-    ) -> list[str]:
-        """Retrieve concept IDs for records matching the user's query. Other methods
-        are responsible for actually retrieving full records.
+    def get_normalization_members(self, term: str) -> tuple[MatchType, list[Condition]]:
+        """Return the winning match type and the source conditions in its group.
 
-        :param search_term: string to match against
-        :param ref_type: type of match to look for.
-        :param include_supplemental: use curated additions and negations.
-            False selects original source references.
-        :return: list of associated concept IDs. Empty if lookup fails.
+        Use the augmented mapping view for reference matching, component membership,
+        and returned conditions. The component includes the winning concept, even
+        when it has no peers. The caller aggregates the conditions.
+
+        :param term: search term, including a source concept ID
+        :return: winning match type and component members, or
+            (MatchType.NO_MATCH, []) if no records match
         """
+        raise NotImplementedError
 
     @abc.abstractmethod
     def get_all_concept_ids(self, source: SourceName | None = None) -> set[str]:
@@ -215,87 +236,19 @@ class AbstractDatabase(abc.ABC):
     @abc.abstractmethod
     def get_all_records(
         self,
-        record_type: RecordType,
+        record_type: RecordType = RecordType.SOURCE,
         *,
         include_supplemental_mappings: bool = False,
         apply_mapping_negations: bool = False,
     ) -> Generator[dict, None, None]:
-        """Retrieve all source or normalized records. Either return all source records,
-        or all records that qualify as "normalized" (i.e., merged groups + source
-        records that are otherwise ungrouped).
-        For example,
+        """Retrieve source records or aggregate published groups.
 
-        .. code-block:: pycon
-
-           >>> from disease.database import create_db
-           >>> from disease.schemas import RecordType
-           >>> db = create_db()
-           >>> for record in db.get_all_records(RecordType.MERGER):
-           >>>     pass  # do something
-
-        :param record_type: type of result to return
-        :param include_supplemental_mappings: include separately stored supplemental mappings
-            for source records only. Stored merged records remain unchanged.
-            The legacy dict conversion does not preserve mapping provenance or
-            relation detail. Defaults to False.
-        :param apply_mapping_negations: filter rejected source assertions. This flag
-            and include_supplemental_mappings are temporary until the GKM-only
-            retrieval API moves augmented record construction to a shared resolver.
+        :param record_type: select source records or normalized groups.
+        :param include_supplemental_mappings: include supplemental assertions in
+            source records.
+        :param apply_mapping_negations: exclude rejected assertions from source
+            records. Normalized groups always use the augmented mapping view.
         :return: Generator that lazily provides records as they are retrieved
-        """
-
-    @abc.abstractmethod
-    def add_source_metadata(self, source_name: SourceName, source: DataSet) -> None:
-        """Add new source metadata entry.
-
-        :param source_name: name of source
-        :param source: source dataset description
-        :raise DatabaseWriteException: if write fails
-        """
-
-    @abc.abstractmethod
-    def add_record(
-        self,
-        disease: Condition,
-        src_name: SourceName,
-        *,
-        supplemental_mappings: list[ConceptMapping] | None = None,
-        mapping_negations: list[ConceptMapping] | None = None,
-    ) -> None:
-        """Add a source-derived record with separately stored supplemental mappings.
-
-        :param disease: source-derived disease record, including source-provided
-            mappings only
-        :param src_name: name of source for record
-        :param supplemental_mappings: supplemental mappings to store separately from the
-            source record. Omitted, None, and empty lists mean no curated mappings.
-        :param mapping_negations: curated rejections of source assertions.
-        """
-
-    @abc.abstractmethod
-    def add_merged_record(self, record: Condition) -> None:
-        """Add merged record to database.
-
-        :param record: merged record to add
-        """
-
-    @abc.abstractmethod
-    def update_merge_ref(self, concept_id: str, merge_ref: Any) -> None:  # noqa: ANN401
-        """Update the merged record reference of an individual record to a new value.
-
-        :param concept_id: record to update
-        :param merge_ref: new ref value
-        :raise DatabaseWriteException: if attempting to update non-existent record
-        """
-
-    @abc.abstractmethod
-    def delete_normalized_concepts(self) -> None:
-        """Remove merged records from the database. Use when performing a new update
-        of normalized data.
-
-        :raise DatabaseReadException: if DB client requires separate read calls and
-            encounters a failure in the process
-        :raise DatabaseWriteException: if deletion call fails
         """
 
     @abc.abstractmethod
@@ -315,22 +268,6 @@ class AbstractDatabase(abc.ABC):
     @abc.abstractmethod
     def close_connection(self) -> None:
         """Perform any manual connection closure procedures if necessary."""
-
-    @abc.abstractmethod
-    def load_from_remote(self, url: str | None = None) -> None:
-        """Load DB from remote dump. Warning: Deletes all existing data.
-
-        :param url: remote location to retrieve gzipped dump file from
-        :raise: NotImplementedError if not supported by DB
-        """
-
-    @abc.abstractmethod
-    def export_db(self, output_directory: Path) -> None:
-        """Dump DB to specified location.
-
-        :param output_directory: path to directory to save DB dump in
-        :raise: NotImplementedError if not supported by DB
-        """
 
 
 # can be set to either `Dev`, `Staging`, or `Prod`

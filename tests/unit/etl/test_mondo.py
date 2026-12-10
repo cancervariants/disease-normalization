@@ -1,6 +1,5 @@
 from pathlib import Path
 
-import deepdiff
 from ga4gh.core.models import ConceptMapping, Relation
 from ga4gh.va_spec.base import Condition, DataSet
 
@@ -12,9 +11,10 @@ from disease.schemas import SourceName, concept_id_to_coding
 
 
 def test_mondo_etl(
+    model_diff,
     mock_db_class: type[AbstractDatabase],
     test_data_dir: Path,
-    diseases: dict[str, Condition],
+    source_diseases: dict[str, Condition],
     sources: dict[str, DataSet],
 ):
     db = mock_db_class()
@@ -29,12 +29,11 @@ def test_mondo_etl(
         "mondo:0004099",
         "mondo:0005233",
     ):
-        expected = diseases[id_key]
+        expected = source_diseases[id_key]
         assert (
-            deepdiff.DeepDiff(
+            model_diff(
                 added_records[id_key],
                 expected,
-                ignore_order=True,
                 report_repetition=True,
             )
             == {}
@@ -42,10 +41,9 @@ def test_mondo_etl(
 
     assert len(db._added_sources) == 1
     assert (
-        deepdiff.DeepDiff(
+        model_diff(
             db._added_sources[SourceName.MONDO],
             sources[SourceName.MONDO],
-            ignore_order=True,
         )
         == {}
     )

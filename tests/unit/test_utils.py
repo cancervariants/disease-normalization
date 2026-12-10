@@ -12,7 +12,7 @@ from disease.utils import get_term_mappings
 def test_db(mock_db_class):
     return mock_db_class(
         get_all_records={
-            RecordType.IDENTITY: [
+            RecordType.SOURCE: [
                 {
                     "concept_id": "ncit:C185069",
                     "label": "Metastatic Hilar Cholangiocarcinoma",
@@ -210,6 +210,6 @@ def test_get_term_mappings_merger(test_db: AbstractDatabase):
 
 def test_get_term_mappings_cancer(test_db: AbstractDatabase):
     results = list(
-        get_term_mappings(test_db, scope=RecordType.IDENTITY, cancer_only=True)
+        get_term_mappings(test_db, scope=RecordType.SOURCE, cancer_only=True)
     )
     assert len(results) == 1
