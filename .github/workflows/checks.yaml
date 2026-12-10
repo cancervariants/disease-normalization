@@ -2,28 +2,18 @@ name: checks
 on: [push, pull_request]
 jobs:
   test:
-    name: ${{ matrix.db_url == 'http://localhost:8002' && 'test' || 'test postgres' }} py${{ matrix.python-version }}
+    name: test py${{ matrix.python-version }}
     runs-on: ubuntu-latest
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.DUMMY_AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.DUMMY_AWS_SECRET_ACCESS_KEY }}
       AWS_DEFAULT_REGION: us-east-2
       AWS_DEFAULT_OUTPUT: text
-      DISEASE_NORM_DB_URL: ${{ matrix.db_url }}
+      DISEASE_NORM_DB_URL: http://localhost:8002
       DISEASE_NORM_TEST: true
     strategy:
       matrix:
-        db_url: ["http://localhost:8002", "postgres://postgres:postgres@localhost:5432/disease_normalizer_test"]
         python-version: ["3.11", "3.12", "3.13"]
-    services:
-      postgres:
-        image: postgres:14
-        env:
-          POSTGRES_USER: 'postgres'
-          POSTGRES_DB: 'disease_normalizer_test'
-          POSTGRES_PASSWORD: 'postgres'
-        ports:
-          - 5432:5432
     steps:
     - uses: actions/checkout@v6
 
@@ -38,18 +28,12 @@ jobs:
         enable-cache: true
 
     - name: Build local DynamoDB
-      if: ${{ env.DISEASE_NORM_DB_URL == 'http://localhost:8002' }}
       run: |
         chmod +x ./tests/scripts/dynamodb_run.sh
         ./tests/scripts/dynamodb_run.sh
 
     - name: Install DynamoDB dependencies
-      if: ${{ env.DISEASE_NORM_DB_URL == 'http://localhost:8002' }}
       run: uv sync --extra etl --extra tests
-
-    - name: Install PG dependencies
-      if: ${{ env.DISEASE_NORM_DB_URL != 'http://localhost:8002' }}
-      run: uv sync --extra etl --extra tests --extra pg
 
     - name: Run tests
       run: uv run pytest tests/
@@ -102,7 +86,7 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --extra docs --extra etl --extra pg
+        run: uv sync --extra docs --extra etl
 
       - name: Attempt docs build
         working-directory: ./docs
