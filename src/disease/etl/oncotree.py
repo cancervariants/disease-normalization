@@ -64,7 +64,7 @@ class OncoTree(Base):
                 {
                     "code": disease_node["code"],
                     "name": disease_node["name"],
-                    "externalReferences": disease_node.get("externalReferences", []),
+                    "externalReferences": disease_node.get("externalReferences", {}),
                 }
             )
         if disease_node.get("children"):
@@ -83,7 +83,7 @@ class OncoTree(Base):
             "associated_with": [],
             "oncologic_disease": True,
         }
-        refs = disease_node.get("externalReferences", [])
+        refs = disease_node["externalReferences"]
         for prefix, codes in refs.items():
             if prefix == "UMLS":
                 normed_prefix = NamespacePrefix.UMLS.value
