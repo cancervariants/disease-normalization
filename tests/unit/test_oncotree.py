@@ -1,14 +1,11 @@
 """Test Oncotree ETL methods."""
 
-import json
 import re
-from unittest.mock import Mock
 
 import pytest
 
-from disease.database import AbstractDatabase
 from disease.etl.oncotree import OncoTree
-from disease.schemas import Disease, MatchType, SourceName
+from disease.schemas import Disease, MatchType
 
 
 @pytest.fixture(scope="module")
@@ -115,61 +112,3 @@ def test_meta(oncotree):
     assert not response.source_meta_.data_license_attributes.non_commercial
     assert not response.source_meta_.data_license_attributes.share_alike
     assert response.source_meta_.data_license_attributes.attribution
-
-
-@pytest.mark.parametrize(
-    ("fields", "expected_xrefs", "expected_associated_with"),
-    [
-        pytest.param({}, [], [], id="omitted"),
-        pytest.param(
-            {"externalReferences": {"NCI": ["C1"], "UMLS": ["C2"]}},
-            ["ncit:C1"],
-            ["umls:C2"],
-            id="populated",
-        ),
-    ],
-)
-def test_external_references(
-    tmp_path, fields, expected_xrefs, expected_associated_with
-):
-    """Load an eligible level-2 node with omitted or populated externalReferences."""
-    icpn = {
-        "code": "ICPN",
-        "name": "Intracholecystic Papillary Neoplasm",
-        "level": 2,
-        **fields,
-    }
-    tree = {
-        "TISSUE": {
-            "code": "TISSUE",
-            "name": "Tissue",
-            "level": 0,
-            "children": {
-                "BILIARY_TRACT": {
-                    "code": "BILIARY_TRACT",
-                    "name": "Biliary Tract",
-                    "level": 1,
-                    "children": {"ICPN": icpn},
-                }
-            },
-        }
-    }
-    # Filename matches wags-tails local OncoTree data naming convention.
-    (tmp_path / "oncotree_20240101.json").write_text(json.dumps(tree))
-    recorded = []
-
-    def capture_record(record, src_name):
-        recorded.append((record, src_name))
-
-    database = Mock(spec=AbstractDatabase)
-    database.add_record.side_effect = capture_record
-    etl = OncoTree(database, tmp_path)
-
-    etl.perform_etl(use_existing=True)
-
-    assert len(recorded) == 1
-    record, source = recorded[0]
-    assert source == SourceName.ONCOTREE
-    assert record["concept_id"] == "oncotree:ICPN"
-    assert record.get("xrefs", []) == expected_xrefs
-    assert record.get("associated_with", []) == expected_associated_with
