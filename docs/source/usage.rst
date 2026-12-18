@@ -66,24 +66,21 @@ Each search mode can be accessed directly within Python using the :py:mod:`query
 Critically, the ``QueryHandler`` class must receive a database interface instance as its first argument. The most straightforward way to construct a database instance, as demonstrated above, is with the :py:meth:`create_db() <disease.database.database.create_db>` method. This method tries to build a database connection based on a number of conditions, which are resolved in the following order:
 
 1) if environment variable ``DISEASE_NORM_ENV`` is set to a value, or if the ``aws_instance`` method argument is True, try to create a cloud DynamoDB connection
-2) if the ``db_url`` method argument is given a non-None value, try to create a DB connection to that address (if it looks like a PostgreSQL URL, create a PostgreSQL connection, but otherwise try DynamoDB)
-3) if the ``DISEASE_NORM_DB_URL`` environment variable is set, try to create a DB connection to that address (if it looks like a PostgreSQL URL, create a PostgreSQL connection, but otherwise try DynamoDB)
-4) otherwise, attempt a DynamoDB connection to the default URL, ``http://localhost:8000``
+2) if ``db_url`` is provided, use it as the DynamoDB endpoint
+3) if ``DISEASE_NORM_DB_URL`` is set, use it as the DynamoDB endpoint
+4) otherwise, use the default DynamoDB endpoint, ``http://localhost:8000``
 
-Users hoping for a more explicit connection declaration may instead call a database class directly, e.g.:
+You can also instantiate the DynamoDB client directly:
 
 .. code-block:: python
 
-    from disease.database.postgresql import PostgresDatabase
+    from disease.database.dynamodb import DynamoDbDatabase
     from disease.query import QueryHandler
-    pg_db = PostgresDatabase(
-        user="postgres",
-        password="matthew_cannon2",
-        db_name="disease_normalizer"
-    )
-    q = QueryHandler(pg_db)
 
-See the API documentation for the :py:mod:`database <disease.database.database>`, :py:mod:`DynamoDB <disease.database.dynamodb>`, and :py:mod:`PostgreSQL <disease.database.postgresql>` modules for more details.
+    db = DynamoDbDatabase("http://localhost:8000")
+    q = QueryHandler(db)
+
+See the API documentation for the :py:mod:`database <disease.database.database>` and :py:mod:`DynamoDB <disease.database.dynamodb>` modules for more details.
 
 Inputs
 ------

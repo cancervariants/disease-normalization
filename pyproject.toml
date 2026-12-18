@@ -36,10 +36,6 @@ dependencies = [
 dynamic = ["version"]
 
 [project.optional-dependencies]
-pg = [
-    "psycopg[binary] ~= 3.3",
-    "requests",
-]
 etl = [
     "owlready2",
     "rdflib",
@@ -97,7 +93,6 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"disease.database.postgresql" = ["*.sql"]
 "disease.etl" = ["*.tsv"]
 
 [tool.pytest.ini_options]

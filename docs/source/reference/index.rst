@@ -24,7 +24,6 @@ Database Modules
 
    disease.database.database
    disease.database.dynamodb
-   disease.database.postgresql
 
 .. _etl-api:
 

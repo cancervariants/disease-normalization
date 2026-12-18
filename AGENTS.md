@@ -14,13 +14,13 @@ Before making changes, read the relevant [architecture decision records](docs/ad
 
 ## Supported database backends
 
-Currently, users can load data either with DynamoDB or Postgres, but Postgres is planned for deprecation. Local testing also makes use of ScyllaDB in place of DynamoDB, and no Dynamo operations should be used that aren't supported by ScyllaDB.
+The Disease Normalizer stores data in DynamoDB. Local testing also makes use of ScyllaDB in place of DynamoDB, and no Dynamo operations should be used that aren't supported by ScyllaDB.
 
 ## Local databases and tests
 
 Agents may run tests with the endpoint and test mode configured in `.env`. The application loads these settings automatically. When `DISEASE_NORM_TEST=True`, the configured database is safe to reset. Pytest drops and recreates it at session startup, even for a single selected test.
 
-The developer starts and stops external database services, including PostgreSQL, DynamoDB Local, and ScyllaDB containers. If a test cannot reach its configured database, report the connection failure to the developer.
+The developer starts and stops external database services, including DynamoDB Local and ScyllaDB containers. If a test cannot reach its configured database, report the connection failure to the developer.
 
 ## Production data refreshes
 

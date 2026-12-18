@@ -7,4 +7,3 @@ The current iteration of the Disease Normalizer stores tens of thousands of symb
 
     Loading and updating data<loading_and_updating_data>
     DynamoDB storage backend<dynamodb>
-    PostgreSQL storage backend<postgresql>
