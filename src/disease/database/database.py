@@ -235,7 +235,7 @@ class AbstractDatabase(abc.ABC):
         *,
         include_supplemental_mappings: bool = False,
         apply_mapping_negations: bool = False,
-    ) -> Generator[dict, None, None]:
+    ) -> Generator[tuple[SourceName, Condition], None, None]:
         """Retrieve source records or aggregate published groups.
 
         :param record_type: select source records or normalized groups.
@@ -243,7 +243,8 @@ class AbstractDatabase(abc.ABC):
             source records.
         :param apply_mapping_negations: exclude rejected assertions from source
             records. Normalized groups always use the augmented mapping view.
-        :return: Generator that lazily provides records as they are retrieved
+        :return: Pairs of owning source and condition. For normalized groups,
+            the source owns the primary coding.
         """
 
     @abc.abstractmethod

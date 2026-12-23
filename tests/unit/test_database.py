@@ -22,6 +22,7 @@ from disease.schemas import (
     RecordType,
     RefType,
     SourceName,
+    coding_to_concept_id,
     concept_id_to_coding,
 )
 
@@ -227,7 +228,21 @@ def test_get_all_records(
 
     result = list(db.get_all_records(RecordType.SOURCE))
     assert len(result) == len(source_diseases)
-    assert {r["concept_id"] for r in result} == set(source_diseases)
+    for source, condition in result:
+        assert isinstance(source, SourceName)
+        assert source == PREFIX_LOOKUP[condition.id.split(":")[0].lower()]
+        assert condition == source_diseases[condition.id]
+    assert {condition.id for _, condition in result} == set(source_diseases)
+    merged = list(db.get_all_records(RecordType.MERGER))
+    assert merged
+    for source, condition in merged:
+        assert isinstance(source, SourceName)
+        assert (
+            source
+            == PREFIX_LOOKUP[
+                coding_to_concept_id(condition.primaryCoding).split(":")[0].lower()
+            ]
+        )
 
 
 @pytest.mark.skipif(not IS_TEST_ENV, reason="not in test environment")
@@ -369,8 +384,11 @@ def test_mapping_negation_views(db, source_diseases, sources, independent_exact_
     assert bool(augmented) is independent_exact_match
     corrected = db.get_source_records(subject)[SourceName.DO][MatchType.CONCEPT_ID][0]
     assert corrected.mappings == supplemental
-    (bulk_record,) = db.get_all_records(RecordType.SOURCE, apply_mapping_negations=True)
-    assert target not in (bulk_record.get("xrefs") or [])
+    ((source, bulk_record),) = db.get_all_records(
+        RecordType.SOURCE, apply_mapping_negations=True
+    )
+    assert source == SourceName.DO
+    assert not bulk_record.mappings
 
 
 @pytest.mark.skipif(not IS_TEST_ENV, reason="requires a test database")

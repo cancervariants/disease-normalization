@@ -55,7 +55,6 @@ from disease.schemas import (
     SourceMeta,
     SourceName,
     coding_to_concept_id,
-    mapcon_to_disease,
 )
 
 _logger = logging.getLogger(__name__)
@@ -739,7 +738,7 @@ class DynamoDbDatabase(AbstractDatabase):
         *,
         include_supplemental_mappings: bool = False,
         apply_mapping_negations: bool = False,
-    ) -> Generator[dict, None, None]:
+    ) -> Generator[tuple[SourceName, Condition], None, None]:
         """Iterate source records or aggregate each published component once."""
         generation = self._read_generation()
         if not generation:
@@ -762,7 +761,7 @@ class DynamoDbDatabase(AbstractDatabase):
                     item, include_supplemental_mappings, apply_mapping_negations
                 )
                 source = item["src_name"]
-            yield {**mapcon_to_disease(condition).model_dump(), "src_name": source}
+            yield SourceName(source), condition
 
     def check_tables_populated(self) -> bool:
         """Check that the published generation has source metadata and conditions."""
