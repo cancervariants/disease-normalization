@@ -15,6 +15,7 @@ from disease.config import get_config
 from disease.database import create_db
 from disease.database.database import AbstractDatabase
 from disease.database.dynamodb import DynamoDbDatabase
+from disease.query import QueryHandler
 from disease.schemas import (
     PREFIX_LOOKUP,
     MatchType,
@@ -303,7 +304,7 @@ def test_cross_source_membership(
         ref_type=RefType.XREFS,
         apply_mapping_negations=False,
         include_supplemental_mappings=False,
-    )[SourceName.DO][MatchType.XREF] == [bridge]
+    )[SourceName.DO][MatchType.EXACT_MAPPING] == [bridge]
     assert db.get_normalization_peers(right.id) == []
     augmented_bridge = bridge.model_copy(update={"mappings": [left_xref]})
     assert db.get_normalization_peers(left.id) == [augmented_bridge]
@@ -325,7 +326,7 @@ def test_cross_source_membership(
         assert sorted(peer.id for peer in peers) == sorted(group - {concept_id})
     assert db.get_source_records(right.id) == {
         SourceName.NCIT: {MatchType.CONCEPT_ID: [right]},
-        SourceName.DO: {MatchType.XREF: [bridge]},
+        SourceName.DO: {MatchType.EXACT_MAPPING: [bridge]},
     }
     assert (
         db.get_source_records(
@@ -363,10 +364,39 @@ def test_mapping_negation_views(db, source_diseases, sources, independent_exact_
         ref_type=RefType.XREFS,
         include_supplemental_mappings=False,
         apply_mapping_negations=False,
-    ) == {SourceName.DO: {MatchType.XREF: [disease]}}
-    augmented = db.get_source_records(target, ref_type=RefType.XREFS)
+    ) == {SourceName.DO: {MatchType.EXACT_MAPPING: [disease]}}
+    augmented = db.get_source_records(target)
     assert bool(augmented) is independent_exact_match
     corrected = db.get_source_records(subject)[SourceName.DO][MatchType.CONCEPT_ID][0]
     assert corrected.mappings == supplemental
     (bulk_record,) = db.get_all_records(RecordType.SOURCE, apply_mapping_negations=True)
     assert target not in (bulk_record.get("xrefs") or [])
+
+
+@pytest.mark.skipif(not IS_TEST_ENV, reason="requires a test database")
+def test_search_mapping_groups(db, source_diseases, sources):
+    """An unloaded target can match the same condition in several groups."""
+    target = "ncit:C4207"
+    coding = concept_id_to_coding(target)
+    condition = source_diseases["DOID:6032"].model_copy(
+        update={
+            "aliases": [target],
+            "mappings": [
+                ConceptMapping(coding=coding, relation=relation)
+                for relation in (Relation.EXACT_MATCH, Relation.RELATED_MATCH)
+            ],
+        }
+    )
+    with db.source_update([SourceName.DO]):
+        db.add_source_metadata(SourceName.DO, sources[SourceName.DO])
+        db.add_record(condition, SourceName.DO)
+
+    handler = QueryHandler(db)
+    response = handler.search(target)
+    assert set(response.source_matches) == {SourceName.DO}
+    assert response.source_matches[SourceName.DO].matches == {
+        "ALIAS": [condition],
+        "EXACT_MAPPING": [condition],
+        "RELATED_MAPPING": [condition],
+    }
+    assert handler.normalize(target).match_type == MatchType.ALIAS

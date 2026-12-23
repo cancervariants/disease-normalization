@@ -87,16 +87,25 @@ class SssomMapping(BaseModel):
         )
 
 
-class MatchType(IntEnum):
-    """Define string constraints for use in Match Type attributes."""
+class MatchType(StrEnum):
+    """How a query matched a source condition."""
 
-    CONCEPT_ID = 100
-    LABEL = 80
-    ALIAS = 60
-    XREF = 60
-    ASSOCIATED_WITH = 60
-    FUZZY_MATCH = 20
-    NO_MATCH = 0
+    CONCEPT_ID = "CONCEPT_ID"
+    LABEL = "LABEL"
+    ALIAS = "ALIAS"
+    EXACT_MAPPING = "EXACT_MAPPING"
+    RELATED_MAPPING = "RELATED_MAPPING"
+    NO_MATCH = "NO_MATCH"
+
+
+MATCH_TYPE_PRIORITY = (
+    MatchType.CONCEPT_ID,
+    MatchType.LABEL,
+    MatchType.ALIAS,
+    MatchType.EXACT_MAPPING,
+    MatchType.RELATED_MAPPING,
+    MatchType.NO_MATCH,
+)
 
 
 class SourceName(StrEnum):
@@ -254,7 +263,6 @@ class RecordType(StrEnum):
 class RefType(StrEnum):
     """Reference item types."""
 
-    # Must be in descending MatchType order.
     LABEL = "label"
     ALIASES = "alias"
     XREFS = "xref"
@@ -303,51 +311,8 @@ class SourceMeta(BaseModel):
 class SourceSearchMatches(BaseModel):
     """Container for matching information from an individual source."""
 
-    match_type: MatchType
-    records: list[Disease] = []
+    matches: dict[MatchType, list[Condition]]
     source_meta_: SourceMeta
-
-    model_config = ConfigDict(
-        json_schema_extra={
-            "example": {
-                "match_type": 80,
-                "records": [
-                    {
-                        "label": "non-small cell lung carcinoma",
-                        "concept_id": "mondo:0005233",
-                        "aliases": [
-                            "non-small cell lung carcinoma (disease)",
-                            "non-small cell carcinoma of lung",
-                            "non-small cell lung cancer",
-                            "non-small cell cancer of lung",
-                            "non-small cell carcinoma of the lung",
-                            "non-small cell cancer of the lung",
-                            "NSCLC",
-                            "NSCLC - non-small cell lung cancer",
-                        ],
-                        "xrefs": ["DOID:3908", "ncit:C2926", "oncotree:NSCLC"],
-                        "associated_with": [
-                            "mesh:D002289",
-                            "efo:0003060",
-                            "umls:C0007131",
-                        ],
-                    }
-                ],
-                "source_meta_": {
-                    "data_license": "CC BY 4.0",
-                    "data_license_url": "https://creativecommons.org/licenses/by/4.0/legalcode",
-                    "version": "2023-07-03",
-                    "data_url": "https://mondo.monarchinitiative.org/pages/download/",
-                    "rdp_url": "http://reusabledata.org/monarch.html",
-                    "data_license_attributes": {
-                        "non_commercial": False,
-                        "attribution": True,
-                        "share_alike": False,
-                    },
-                },
-            }
-        }
-    )
 
 
 class ServiceMeta(BaseModel):
@@ -387,7 +352,7 @@ class NormalizationService(BaseModel):
             "example": {
                 "query": "childhood leukemia",
                 "warnings": None,
-                "match_type": 80,
+                "match_type": "LABEL",
                 "disease": {
                     "id": "normalize.disease.ncit:C4989",
                     "primaryCoding": {
@@ -496,67 +461,6 @@ class SearchService(BaseModel):
     warnings: dict | None = None
     source_matches: dict[SourceName, SourceSearchMatches]
     service_meta_: ServiceMeta
-
-    model_config = ConfigDict(
-        json_schema_extra={
-            "query": "nsclc",
-            "source_matches": {
-                "OMIM": {
-                    "records": [],
-                    "source_meta_": {
-                        "data_license": "custom",
-                        "data_license_url": "https://omim.org/help/agreement",
-                        "version": "20231030",
-                        "data_url": "https://www.omim.org/downloads",
-                        "rdp_url": "http://reusabledata.org/omim.html",
-                        "data_license_attributes": {
-                            "non_commercial": False,
-                            "attribution": True,
-                            "share_alike": True,
-                        },
-                    },
-                },
-                "DO": {
-                    "records": [
-                        {
-                            "label": "lung non-small cell carcinoma",
-                            "concept_id": "DOID:3908",
-                            "aliases": [
-                                "Non-small cell lung cancer",
-                                "NSCLC",
-                                "non-small cell lung carcinoma",
-                            ],
-                            "xrefs": ["ncit:C2926"],
-                            "associated_with": [
-                                "mesh:D002289",
-                                "kegg.disease:05223",
-                                "efo:0003060",
-                                "umls:C0007131",
-                            ],
-                            "match_type": 60,
-                        }
-                    ],
-                    "source_meta_": {
-                        "data_license": "CC0 1.0",
-                        "data_license_url": "https://creativecommons.org/publicdomain/zero/1.0/legalcode",
-                        "version": "2023-07-24",
-                        "data_url": "http://www.obofoundry.org/ontology/doid.html",
-                        "data_license_attributes": {
-                            "non_commercial": False,
-                            "attribution": False,
-                            "share_alike": False,
-                        },
-                    },
-                },
-            },
-            "service_meta_": {
-                "name": "disease-normalizer",
-                "version": "0.4.0.dev1",
-                "response_datetime": "2023-10-31T10:53:30.890262",
-                "url": "https://github.com/cancervariants/disease-normalization",
-            },
-        }
-    )
 
 
 class ServiceEnvironment(StrEnum):

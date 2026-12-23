@@ -491,11 +491,12 @@ class DynamoDbDatabase(AbstractDatabase):
         ):
             for mapping in mappings:
                 term = coding_to_concept_id(mapping.coding).lower()
-                kind = (
-                    "xref"
-                    if mapping.relation == Relation.EXACT_MATCH
-                    else "associated_with"
-                )
+                if mapping.relation == Relation.EXACT_MATCH:
+                    kind = RefType.XREFS
+                elif mapping.relation == Relation.RELATED_MATCH:
+                    kind = RefType.ASSOCIATED_WITH
+                else:
+                    continue
                 negated = not supplemental and (term, mapping.relation) in rejected
                 yield (
                     term,
@@ -683,7 +684,17 @@ class DynamoDbDatabase(AbstractDatabase):
             ):
                 continue
             concept = ref["concept_id"]
-            matches[source, MatchType[ref["ref_type"].upper()]].add(concept)
+            kind = ref["ref_type"]
+            if kind == RefType.XREFS:
+                match_type = MatchType.EXACT_MAPPING
+            elif kind == RefType.ASSOCIATED_WITH:
+                # Older indexes stored every non-exact predicate under this type.
+                if ref["sk"].split("#", 3)[2] != Relation.RELATED_MATCH.value:
+                    continue
+                match_type = MatchType.RELATED_MAPPING
+            else:
+                match_type = MatchType(kind.upper())
+            matches[source, match_type].add(concept)
             owners[concept] = source
         records = self._fetch(
             generation, owners, include_supplemental_mappings, apply_mapping_negations

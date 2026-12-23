@@ -74,22 +74,10 @@ class _Tag(str, Enum):
 
 
 # endpoint description text
-get_matches_summary = "Given query, provide highest matches from each source."
+get_matches_summary = "Return all matching conditions grouped by source and match type."
 search_descr = "Search for disease term."
 response_descr = "A response to a validly-formed query."
 q_descr = "Disease term to search for."
-incl_descr = (
-    "Comma-separated list of source names to include in "
-    "response. Will exclude all other sources. Will return HTTP "
-    "status code 422: Unprocessable Entity if both 'incl' and "
-    "'excl' parameters are given."
-)
-excl_descr = (
-    "Comma-separated list of source names to exclude in "
-    "response. Will include all other sources. Will return HTTP "
-    "status code 422: Unprocessable Entity if both 'incl' and"
-    "'excl' parameters are given."
-)
 normalize_description = (
     "Return merged strongest-match concept for query string provided by user."
 )
@@ -107,23 +95,9 @@ normalize_description = (
 def search(
     request: Request,
     q: Annotated[str, Query(description=q_descr)],
-    incl: Annotated[str | None, Query(description=incl_descr)] = "",
-    excl: Annotated[str | None, Query(description=excl_descr)] = "",
 ) -> SearchService:
-    """For each source, return strongest-match concepts for query string
-    provided by user.
-
-    :param q: disease search term
-    :param incl: sources to include
-    :param excl: sources to excl
-    :return: search results
-    """
-    query_handler = request.app.state.query_handler
-    try:
-        response = query_handler.search(html.unescape(q), incl=incl, excl=excl)
-    except InvalidParameterException as e:
-        raise HTTPException(status_code=422, detail=str(e)) from None
-    return response
+    """Search all loaded sources for the given disease term."""
+    return request.app.state.query_handler.search(html.unescape(q))
 
 
 merged_matches_summary = "Given query, provide normalized record."

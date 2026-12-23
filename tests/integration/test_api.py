@@ -36,12 +36,12 @@ async def test_search(api_client: AsyncClient):
     response = await api_client.get("/disease/search?q=neuroblastoma")
     assert response.status_code == 200
     assert (
-        response.json()["source_matches"]["Mondo"]["records"][0]["concept_id"]
+        response.json()["source_matches"]["Mondo"]["matches"]["LABEL"][0]["id"]
         == "mondo:0005072"
     )
 
-    response = await api_client.get("/disease/search?q=neuroblastoma&incl=sdkl")
-    assert response.status_code == 422
+    response = await api_client.get("/disease/search?q=unknown-disease-xyz")
+    assert response.json()["source_matches"]["Mondo"]["matches"] == {}
 
     response = await api_client.get("/disease/search")
     assert response.status_code == 422
@@ -52,6 +52,7 @@ async def test_normalize(api_client: AsyncClient):
     """Test /normalize endpoint."""
     response = await api_client.get("/disease/normalize?q=neuroblastoma")
     assert response.status_code == 200
+    assert response.json()["match_type"] == "LABEL"
     assert response.json()["disease"]["primaryCoding"] == {
         "id": "ncit:C3270",
         "code": "C3270",
