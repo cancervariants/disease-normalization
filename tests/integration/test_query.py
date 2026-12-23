@@ -6,7 +6,7 @@ import pytest
 from ga4gh.va_spec.base import Condition
 
 from disease.database import AbstractDatabase
-from disease.query import InvalidParameterException, QueryHandler
+from disease.query import QueryHandler
 from disease.schemas import MatchType, SourceName
 
 
@@ -35,44 +35,18 @@ def test_query(query_handler: QueryHandler):
     assert isinstance(matches, dict)
     assert len(matches) == 5
     ncit = matches["NCIt"]
-    assert len(ncit.records) == 1
-    ncit_record = ncit.records[0]
-    assert ncit_record.label == "Neuroblastoma"
+    (record,) = ncit.matches[MatchType.LABEL]
+    assert isinstance(record, Condition)
+    assert record.name == "Neuroblastoma"
 
 
-def test_query_specify_query_handlers(query_handler: QueryHandler):
-    """Test inclusion and exclusion of sources in query."""
-    # test full inclusion
-    sources = "ncit,mondo,do,oncotree,omim"
-    resp = query_handler.search("Neuroblastoma", incl=sources, excl="")
-    matches = resp.source_matches
-    assert len(matches) == 5
-    assert SourceName.NCIT in matches
-    assert SourceName.MONDO in matches
-    assert SourceName.DO in matches
-    assert SourceName.ONCOTREE in matches
-    assert SourceName.OMIM in matches
-
-    # test full exclusion
-    resp = query_handler.search("Neuroblastoma", excl=sources)
-    matches = resp.source_matches
-    assert len(matches) == 0
-
-    # test case insensitive
-    resp = query_handler.search("Neuroblastoma", excl="NCIt")
-    matches = resp.source_matches
-    assert SourceName.NCIT not in matches
-    resp = query_handler.search("Neuroblastoma", incl="nCiT")
-    matches = resp.source_matches
-    assert SourceName.NCIT in matches
-
-    # test error on invalid source names
-    with pytest.raises(InvalidParameterException):
-        resp = query_handler.search("Neuroblastoma", incl="nct")
-
-    # test error for supplying both incl and excl args
-    with pytest.raises(InvalidParameterException):
-        resp = query_handler.search("Neuroblastoma", incl="mondo", excl="ncit")
+@pytest.mark.parametrize("term", ["  ", "this-will-not-normalize"])
+def test_empty_search(query_handler: QueryHandler, term: str):
+    response = query_handler.search(term)
+    assert set(response.source_matches) == set(SourceName)
+    for source in response.source_matches.values():
+        assert source.matches == {}
+        assert source.source_meta_.version
 
 
 def test_normalize_query(
@@ -135,7 +109,7 @@ def test_normalize_non_mondo(
         assert SourceName.NCIT in response.source_meta_
 
     response = query_handler.normalize("orphanet:635")
-    assert response.match_type == MatchType.XREF
+    assert response.match_type == MatchType.RELATED_MAPPING
     assert len(response.source_meta_) == 4
     compare_disease(
         response, expected_normalized_diseases["normalize.disease.ncit:C3270"]

@@ -61,6 +61,11 @@ def test_select_best_match(source_diseases):
         SourceName.NCIT: {MatchType.ALIAS: [other, ncit]},
     }
     assert select_best_match(matches) == (MatchType.LABEL, do)
+    mappings = {MatchType.RELATED_MAPPING: [other], MatchType.EXACT_MAPPING: [ncit]}
+    assert select_best_match({SourceName.NCIT: mappings}) == (
+        MatchType.EXACT_MAPPING,
+        ncit,
+    )
     matches[SourceName.NCIT] = {MatchType.LABEL: [other, ncit]}
     assert select_best_match(matches) == (MatchType.LABEL, ncit)
 
