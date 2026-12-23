@@ -207,16 +207,16 @@ class AbstractDatabase(abc.ABC):
         """
         raise NotImplementedError
 
-    def get_normalization_members(self, term: str) -> tuple[MatchType, list[Condition]]:
-        """Return the winning match type and the source conditions in its group.
+    def get_normalization_peers(self, concept_id: str) -> list[Condition]:
+        """Return each other member of the source concept's normalization group once.
 
-        Use the augmented mapping view for reference matching, component membership,
-        and returned conditions. The component includes the winning concept, even
-        when it has no peers. The caller aggregates the conditions.
+        Follow exact-match XREFs in either direction between loaded concepts,
+        including transitive links. Include supplemental mappings and apply
+        negations both when determining membership and in returned conditions.
 
-        :param term: search term, including a source concept ID
-        :return: winning match type and component members, or
-            (MatchType.NO_MATCH, []) if no records match
+        :param concept_id: source concept ID selected from get_source_records
+        :return: peers excluding the supplied concept, or [] for a singleton
+            or an unloaded concept
         """
         raise NotImplementedError
 

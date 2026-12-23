@@ -166,11 +166,10 @@ def test_crud_source_records(
 
 
 @pytest.mark.skipif(not IS_TEST_ENV, reason="not in test environment")
-def test_get_normalization_members(
+def test_get_normalization_peers(
     db: AbstractDatabase,
     source_diseases: dict[str, Condition],
     sources: dict[SourceName, DataSet],
-    model_diff,
 ):
     records = {
         SourceName.MONDO: source_diseases["mondo:0005072"],
@@ -181,11 +180,9 @@ def test_get_normalization_members(
             db.add_source_metadata(source, sources[source])
             db.add_record(record, source)
 
-    match_type, members = db.get_normalization_members(records[SourceName.MONDO].id)
-
-    assert match_type == MatchType.CONCEPT_ID
-    diff = model_diff(list(records.values()), members, report_repetition=True)
-    assert diff == {}, diff.pretty()
+    mondo, ncit = records.values()
+    assert db.get_normalization_peers(mondo.id) == [ncit]
+    assert db.get_normalization_peers(ncit.id) == [mondo]
 
 
 @pytest.mark.skipif(not IS_TEST_ENV, reason="not in test environment")
@@ -307,7 +304,9 @@ def test_cross_source_membership(
         apply_mapping_negations=False,
         include_supplemental_mappings=False,
     )[SourceName.DO][MatchType.XREF] == [bridge]
-    assert db.get_normalization_members(right.id) == (MatchType.CONCEPT_ID, [right])
+    assert db.get_normalization_peers(right.id) == []
+    augmented_bridge = bridge.model_copy(update={"mappings": [left_xref]})
+    assert db.get_normalization_peers(left.id) == [augmented_bridge]
 
     with db.source_update([SourceName.DO]):
         db.add_source_metadata(SourceName.DO, sources[SourceName.DO])
@@ -318,12 +317,16 @@ def test_cross_source_membership(
             supplemental_mappings=[right_xref],
         )
         db.complete_write_transaction()
-        assert db.get_normalization_members(right.id)[1] == [right]
+        assert db.get_normalization_peers(right.id) == []
 
-    for term in (left.id, bridge.id, right.id):
-        kind, members = db.get_normalization_members(term)
-        assert kind == MatchType.CONCEPT_ID
-        assert {m.id for m in members} == {left.id, bridge.id, right.id}
+    group = {left.id, bridge.id, right.id}
+    for concept_id in group:
+        peers = db.get_normalization_peers(concept_id)
+        assert sorted(peer.id for peer in peers) == sorted(group - {concept_id})
+    assert db.get_source_records(right.id) == {
+        SourceName.NCIT: {MatchType.CONCEPT_ID: [right]},
+        SourceName.DO: {MatchType.XREF: [bridge]},
+    }
     assert (
         db.get_source_records(
             right.id, ref_type=RefType.XREFS, include_supplemental_mappings=False
@@ -332,9 +335,8 @@ def test_cross_source_membership(
     )
 
     db.delete_source(SourceName.DO)
-    assert db.get_normalization_members(left.id)[1] == [left]
-    assert db.get_normalization_members(right.id)[1] == [right]
-    assert db.get_normalization_members(bridge.id) == (MatchType.NO_MATCH, [])
+    for concept_id in group:
+        assert db.get_normalization_peers(concept_id) == []
 
 
 @pytest.mark.skipif(not IS_TEST_ENV, reason="requires a test database")

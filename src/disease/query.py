@@ -18,6 +18,7 @@ from disease.schemas import (
     ServiceMeta,
     SourceMeta,
     SourceName,
+    SourcePriority,
     mapcon_to_disease,
 )
 
@@ -26,6 +27,26 @@ _logger = logging.getLogger(__name__)
 
 class InvalidParameterException(Exception):  # noqa: N818
     """Exception for invalid parameter args provided by the user."""
+
+
+def select_best_match(
+    matches: dict[SourceName, dict[MatchType, list[Condition]]],
+) -> tuple[MatchType, Condition | None]:
+    """Rank matches by strength, then source priority and ascending concept ID."""
+    candidates = (
+        (kind, source, record)
+        for source, groups in matches.items()
+        for kind, records in groups.items()
+        for record in records
+    )
+    winner = min(
+        candidates,
+        key=lambda item: (-item[0], SourcePriority[item[1].name], item[2].id),
+        default=None,
+    )
+    if winner is None:
+        return MatchType.NO_MATCH, None
+    return winner[0], winner[2]
 
 
 class QueryHandler:
@@ -225,12 +246,11 @@ class QueryHandler:
         disease: Condition | None = None
         source_meta: dict[SourceName, SourceMeta] | None = None
         if query:
-            member_match_type, members = self.db.get_normalization_members(
-                query.lower().strip()
-            )
-            if members:
-                match_type = member_match_type
-                disease = aggregate_conditions(members)
+            term = query.lower().strip().removeprefix("normalize.disease.")
+            match_type, winner = select_best_match(self.db.get_source_records(term))
+            if winner is not None:
+                peers = self.db.get_normalization_peers(winner.id)
+                disease = aggregate_conditions([winner, *peers])
                 source_meta = self._get_normalized_source_meta(disease)
 
         return NormalizationService(

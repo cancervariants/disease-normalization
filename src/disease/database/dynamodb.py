@@ -54,7 +54,6 @@ from disease.schemas import (
     SourceDataSet,
     SourceMeta,
     SourceName,
-    SourcePriority,
     coding_to_concept_id,
     mapcon_to_disease,
 )
@@ -527,7 +526,6 @@ class DynamoDbDatabase(AbstractDatabase):
             for peer in tuple(edges[concept]):
                 edges[peer].add(concept)
 
-        grouped = set()
         remaining = loaded
         with self.diseases.batch_writer(overwrite_by_pkeys=["pk", "sk"]) as writer:
             while remaining:
@@ -541,7 +539,6 @@ class DynamoDbDatabase(AbstractDatabase):
                     stack.extend(neighbors)
                 if len(component) == 1:
                     continue
-                grouped.update(component)
                 members = sorted(component)
                 for concept in members:
                     writer.put_item(
@@ -573,7 +570,6 @@ class DynamoDbDatabase(AbstractDatabase):
                             "ref_type": kind,
                             "is_supplemental": supplemental,
                             "is_negated": negated,
-                            "grouped": concept in grouped,
                         }
                     )
 
@@ -697,38 +693,20 @@ class DynamoDbDatabase(AbstractDatabase):
             result.setdefault(source, {})[kind] = [records[i] for i in sorted(ids)]
         return result
 
-    def get_normalization_members(self, term: str) -> tuple[MatchType, list[Condition]]:
-        """Resolve the best augmented match and retrieve its connected component."""
+    def get_normalization_peers(self, concept_id: str) -> list[Condition]:
+        """Fetch only the other members in the augmented view."""
         generation = self._read_generation()
-        term = term.strip().lower().removeprefix("normalize.disease.")
-        kinds = ["concept_id", *(r.value for r in RefType)]
-        winner = min(
-            self._matches(generation, term, True, True),
-            key=lambda r: (
-                not r["grouped"],
-                kinds.index(r["ref_type"]),
-                SourcePriority[r["src_name"].upper()],
-                r["concept_id"],
-            ),
-            default=None,
-        )
-        if winner is None:
-            return MatchType.NO_MATCH, []
-        concept = winner["concept_id"]
-        owners = self._member_owners(generation, concept, winner["src_name"])
-        records = self._fetch(generation, owners, True, True)
-        return MatchType[winner["ref_type"].upper()], [
-            records[i] for i in sorted(records)
-        ]
+        if not generation:
+            return []
+        owners = self._peer_owners(generation, concept_id.lower())
+        return list(self._fetch(generation, owners, True, True).values())
 
-    def _member_owners(
-        self, generation: str, concept: str, source: str
-    ) -> dict[str, str]:
+    def _peer_owners(self, generation: str, concept: str) -> dict[str, str]:
         membership = self.diseases.get_item(
             Key={"pk": f"{generation}#CONCEPT#{concept}", "sk": "MEMBERSHIP"},
             ConsistentRead=True,
         ).get("Item", {})
-        return {concept: source, **membership.get("peers", {})}
+        return membership.get("peers", {})
 
     def get_all_concept_ids(self, source: SourceName | None = None) -> set[str]:
         """List source concept IDs in the published generation."""
@@ -761,7 +739,8 @@ class DynamoDbDatabase(AbstractDatabase):
             if concept in seen:
                 continue
             if record_type == RecordType.MERGER:
-                owners = self._member_owners(generation, concept, item["src_name"])
+                owners = self._peer_owners(generation, concept)
+                owners[concept] = item["src_name"]
                 seen.update(owners)
                 condition = aggregate_conditions(
                     list(self._fetch(generation, owners, True, True).values())

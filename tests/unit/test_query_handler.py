@@ -5,7 +5,7 @@ from unittest.mock import create_autospec
 from ga4gh.va_spec.base import Condition, DataSet
 
 from disease.database.database import AbstractDatabase
-from disease.query import QueryHandler
+from disease.query import QueryHandler, select_best_match
 from disease.schemas import (
     DataLicenseAttributes,
     MatchType,
@@ -36,10 +36,10 @@ def test_normalize_preserves_mapping_when_source_metadata_is_missing(
         ),
     )
     database = create_autospec(AbstractDatabase, instance=True)
-    database.get_normalization_members.return_value = (
-        MatchType.CONCEPT_ID,
-        [condition],
-    )
+    database.get_source_records.return_value = {
+        SourceName.DO: {MatchType.CONCEPT_ID: [condition]}
+    }
+    database.get_normalization_peers.return_value = []
     database.get_source_metadata.side_effect = {SourceName.DO: do_metadata}.get
 
     response = QueryHandler(database).normalize("DOID:3908")
@@ -49,3 +49,27 @@ def test_normalize_preserves_mapping_when_source_metadata_is_missing(
     assert response.disease.mappings is not None
     assert ncit_mapping in response.disease.mappings
     assert response.source_meta_ == {SourceName.DO: do_metadata}
+
+
+def test_select_best_match(source_diseases):
+    """Match strength precedes source priority, then ascending concept ID."""
+    do = source_diseases["DOID:3908"]
+    ncit = source_diseases["ncit:C3270"]
+    other = source_diseases["ncit:C8091"]
+    matches = {
+        SourceName.DO: {MatchType.LABEL: [do]},
+        SourceName.NCIT: {MatchType.ALIAS: [other, ncit]},
+    }
+    assert select_best_match(matches) == (MatchType.LABEL, do)
+    matches[SourceName.NCIT] = {MatchType.LABEL: [other, ncit]}
+    assert select_best_match(matches) == (MatchType.LABEL, ncit)
+
+
+def test_normalize_no_match():
+    """Skip the membership read when no reference matches."""
+    database = create_autospec(AbstractDatabase, instance=True)
+    database.get_source_records.return_value = {}
+    response = QueryHandler(database).normalize("unknown")
+    assert response.match_type == MatchType.NO_MATCH
+    assert response.disease is None
+    database.get_normalization_peers.assert_not_called()
