@@ -6,13 +6,13 @@
 
 ## Context
 
-Currently `GET /search` returns the best match record for each source, given a query term. It returns these records in a bespoke, nonstandard model.
+Currently `GET /search` returns all records tied for the strongest match type in each selected source. It returns these records in a bespoke, nonstandard model.
 
 ## Decision
 
 We want to continue our work adopting the GKM Condition as a standard, interoperable data object by returning it from the `search` HTTP endpoint and query method. We also want to update the shape of the API response to include all matches, grouped by source and match type.
 
-Return every matching group in the [ADR-002](002-sssom-mappings.md) source view. Always return metadata for all known sources. A source with no hits has `matches={}`. Reserve `NO_MATCH` for normalization.
+Return every matching group in the [ADR-002](002-sssom-mappings.md) source view. Remove `incl` and `excl` from `GET /search` and `QueryHandler.search`. Search all loaded sources and return metadata for each one. A source with no hits has `matches={}`. Reserve `NO_MATCH` for normalization.
 
 ### Match types
 
@@ -28,7 +28,6 @@ class MatchType(StrEnum):
     ALIAS = "ALIAS"
     EXACT_MAPPING = "EXACT_MAPPING"
     RELATED_MAPPING = "RELATED_MAPPING"
-    BROAD_MAPPING = "BROAD_MAPPING"
     NO_MATCH = "NO_MATCH"
 
 
@@ -38,7 +37,6 @@ MATCH_TYPE_PRIORITY = (
     MatchType.ALIAS,
     MatchType.EXACT_MAPPING,
     MatchType.RELATED_MAPPING,
-    MatchType.BROAD_MAPPING,
     MatchType.NO_MATCH,
 )
 ```
@@ -51,15 +49,14 @@ Replace the old `Disease.associated_with` category with match types derived from
 | --- | --- |
 | `skos:exactMatch` | `EXACT_MAPPING` |
 | `skos:relatedMatch` | `RELATED_MAPPING` |
-| `skos:broadMatch` | `BROAD_MAPPING` |
 
-Mapping types describe how the returned concept relates to the query. Exact and related mappings are symmetric. A broad mapping points from the concept identified by the query to a broader concept.
+Match the query directly against concept identifiers, labels, aliases, and mapping target identifiers. Only explicit assertions with the predicates above produce mapping lookup entries in the applicable view. A mapping match returns the condition asserting the mapping, even if the target concept is absent from the database. Matching a condition does not trigger traversal of its mappings.
 
-For example, suppose T-cell leukemia has a `skos:broadMatch` to leukemia. Searching for “T-cell leukemia” returns T-cell leukemia under `LABEL` and leukemia under `BROAD_MAPPING`, each grouped under its own source. Searching for “leukemia” does not return T-cell leukemia on the strength of that assertion. Neither `skos:closeMatch` nor `skos:narrowMatch` produces a lookup entry.
+For example, if A asserts `A skos:exactMatch B`, searching for B’s identifier returns A under `EXACT_MAPPING`. If B is loaded, it also appears under `CONCEPT_ID`. This assertion alone produces no match for B when searching for A’s identifier and no match for A when searching for B’s label.
 
 ### Normalization priority
 
-The [ADR-003 selector](003-simplify-merge.md#decision) uses `MATCH_TYPE_PRIORITY` from first to last. Related mappings are a fallback after direct and exact matches, followed by broad mappings. Neither adds peers to a normalization group. `NO_MATCH` indicates an empty result. The database API stays as defined in ADR-003.
+The [ADR-003 selector](003-simplify-merge.md#decision) uses `MATCH_TYPE_PRIORITY` from first to last. Related mappings are a fallback after direct and exact matches. A related mapping does not add peers to a normalization group. `NO_MATCH` indicates an empty result. The database API stays as defined in ADR-003.
 
 ### `GET /search` response structure
 
@@ -85,7 +82,11 @@ class SearchService(BaseModel):
 
 ## Consequences
 
-* Retrieval must follow broad mappings from the matched concept to the broader concept in the applicable mapping view. Looking up records that cite the query as a mapping target would reverse this relationship.
+* `disease.schemas.mapcon_to_disease` and `disease.schemas.disease_to_mapcon` will be removed
+* Removing `incl` and `excl` breaks source filtering for HTTP clients and Python callers, including the VICC Meta-Knowledgebase and VarCat. Callers that need a subset of sources must filter `source_matches` locally.
 * Clients of `GET /search` and `QueryHandler.search` must read lists of conditions grouped by match type and handle empty dictionaries for sources with no hits.
-* HTTP clients and Python `QueryHandler` callers, including the VICC Meta-Knowledgebase and VarCat, must handle uppercase string keys in search and string values for normalization's `match_type`. Replace `XREF` with `EXACT_MAPPING` and `ASSOCIATED_WITH` with `RELATED_MAPPING` or `BROAD_MAPPING` according to the predicate. Python callers relying on numeric comparisons or `max()` must use the explicit priority order.
-* `GET /normalize` and `QueryHandler.normalize` can return a different concept when related and broad mappings compete.
+* HTTP clients and Python `QueryHandler` callers, including the VICC Meta-Knowledgebase and VarCat, must handle uppercase string keys in search and string values for normalization's `match_type`. Replace `XREF` with `EXACT_MAPPING` and `ASSOCIATED_WITH` with `RELATED_MAPPING` for related mappings. Python callers relying on numeric comparisons or `max()` must use the explicit priority order.
+
+## Future directions
+
+We may support `skos:broadMatch` as a distinct match type in the future. First decide which direction to look up the mapping and whether broader or narrower concepts are useful candidates for search and normalization. For now, broad mappings may appear in returned conditions but produce no lookup entries for either operation.

@@ -29,7 +29,7 @@ A normalization group is a connected component of the undirected graph of effect
 
 ### Database API
 
-Search and normalization share `get_source_records`. Replace `get_normalization_members(term)` with a peer lookup by source concept ID. Database implementations and direct callers must switch to this contract. The signatures of `QueryHandler.search` and `QueryHandler.normalize` stay the same.
+Search and normalization share `get_source_records`. Replace `get_normalization_members(term)` with a peer lookup by source concept ID. Database implementations and direct callers must switch to this contract. The signature of `QueryHandler.normalize` stays the same. [ADR-004](004-return-condition-from-search.md#decision) removes `incl` and `excl` from `QueryHandler.search`. The database retains its optional `sources` filter.
 
 ```python
 def get_source_records(
