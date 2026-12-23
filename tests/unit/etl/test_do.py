@@ -9,12 +9,12 @@ from disease.schemas import SourceName
 
 def test_do_etl(
     model_diff,
-    mock_db_class: type[AbstractDatabase],
+    mock_db: AbstractDatabase,
     test_data_dir: Path,
     source_diseases: dict[str, Condition],
     sources: dict[str, DataSet],
 ):
-    db = mock_db_class()
+    db = mock_db
     etl = DO(db, test_data_dir / "do")
     etl.perform_etl(use_existing=True)
 

@@ -4,7 +4,18 @@ import logging
 from collections.abc import Generator
 
 from disease.database import AbstractDatabase
-from disease.schemas import RecordType, SourceMeta, SourceName
+from disease.schemas import (
+    NAMESPACE_TO_SYSTEM_URI,
+    NamespacePrefix,
+    RecordType,
+    SourceMeta,
+    SourceName,
+    coding_to_concept_id,
+)
+
+_SOURCE_SYSTEMS = {
+    NAMESPACE_TO_SYSTEM_URI[NamespacePrefix[source.name]] for source in SourceName
+}
 
 
 def get_source_meta(
@@ -54,17 +65,25 @@ def get_term_mappings(
         record_type = scope
         src_name = None
 
-    for record in database.get_all_records(record_type=record_type):
-        if src_name and record["src_name"] != src_name:
+    for source, condition in database.get_all_records(record_type=record_type):
+        if src_name and source != src_name:
             continue
-        if cancer_only and record.get("oncologic_disease") is not True:
+        if cancer_only and not any(
+            ext.name == "oncologic_disease" and ext.value is True
+            for ext in condition.extensions or []
+        ):
             continue
 
+        # Preserve the export order, with supported source identifiers first.
+        mappings = sorted(
+            condition.mappings or [],
+            key=lambda m: m.coding.system not in _SOURCE_SYSTEMS,
+        )
         yield {
-            "concept_id": record["concept_id"],
-            "label": record["label"],
-            "aliases": record.get("aliases", []),
-            "xrefs": record.get("xrefs", []) + record.get("associated_with", []),
+            "concept_id": coding_to_concept_id(condition.primaryCoding),
+            "label": condition.name,
+            "aliases": condition.aliases or [],
+            "xrefs": [coding_to_concept_id(m.coding) for m in mappings],
         }
 
 

@@ -12,12 +12,12 @@ from disease.schemas import SourceName, concept_id_to_coding
 
 def test_mondo_etl(
     model_diff,
-    mock_db_class: type[AbstractDatabase],
+    mock_db: AbstractDatabase,
     test_data_dir: Path,
     source_diseases: dict[str, Condition],
     sources: dict[str, DataSet],
 ):
-    db = mock_db_class()
+    db = mock_db
     etl = Mondo(db, test_data_dir / "mondo")
     etl.perform_etl(use_existing=True)
 
@@ -49,14 +49,14 @@ def test_mondo_etl(
     )
 
 
-def test_run_specific_curation(mock_db_class, test_data_dir, monkeypatch):
+def test_run_specific_curation(mock_db, test_data_dir, monkeypatch):
     subject = "mondo:0005072"
     mapping = ConceptMapping(
         coding=concept_id_to_coding("ncit:C4207"), relation=Relation.EXACT_MATCH
     )
     bundled = EtlMappings({subject: [mapping]}, {})
     monkeypatch.setattr(base, "get_etl_mappings", lambda: bundled)
-    db = mock_db_class()
+    db = mock_db
     etl = Mondo(db, test_data_dir / "mondo")
     first_ids = etl.perform_etl(use_existing=True)
     assert db._added_supplemental_mappings[subject] == [mapping]
